@@ -344,3 +344,14 @@ require(['vs/editor/editor.main'], async () => {
 });
 addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); save(); } });
 addEventListener('beforeunload', e => { if (state.tabs.some(isDirty)) e.preventDefault(); });
+
+// ---------- PWA ----------
+if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+let installEvt;
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; $('#btn-install').classList.remove('hidden'); });
+$('#btn-install').onclick = async () => {
+  if (!installEvt) return;
+  installEvt.prompt(); await installEvt.userChoice;
+  installEvt = null; $('#btn-install').classList.add('hidden');
+};
+addEventListener('appinstalled', () => $('#btn-install').classList.add('hidden'));
