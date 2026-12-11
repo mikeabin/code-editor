@@ -6,6 +6,7 @@ const archiver = require('archiver');
 const app = express();
 const PORT = process.env.PORT || 3000;
 const WORKSPACE = path.join(__dirname, 'workspace');
+require('fs').mkdirSync(WORKSPACE, { recursive: true });
 const HIDDEN = new Set(['.git', 'node_modules', '.DS_Store', 'Thumbs.db']);
 const IMAGE = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.avif']);
 const MAX_TEXT = 5 * 1024 * 1024;
