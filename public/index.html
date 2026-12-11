@@ -5,12 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Web Code Editor</title>
   <link rel="icon" href="/editor-icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#007acc">
+  <link rel="apple-touch-icon" href="/icon-192.png">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <div id="app">
     <div id="titlebar">
       <span id="title">Web Code Editor</span>
+      <button id="btn-install" class="ghost hidden" title="Installeer als app">Installeer app</button>
       <button id="btn-download" class="ghost" title="Download project als zip"><svg class="ic" viewBox="0 0 16 16" width="16" height="16"><path d="M8 2.5V11 M4.5 7.5L8 11l3.5-3.5 M2.5 11v2.5h11V11"/></svg> Download zip</button>
       <button id="btn-preview" class="primary" title="Open live preview (Ctrl+Alt+P)">▶ Live preview</button>
     </div>
