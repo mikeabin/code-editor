@@ -286,7 +286,12 @@ async function uploadList(list) {
 const toList = files => [...files].map(f => ({ path: f.webkitRelativePath || f.name, file: f }));
 $('#up-files').onclick = () => $('#in-files').click();
 $('#up-folder').onclick = () => $('#in-folder').click();
-for (const id of ['#in-files', '#in-folder']) $(id).onchange = e => { uploadList(toList(e.target.files)); e.target.value = ''; };
+$('#in-files').onchange = e => { uploadList(toList(e.target.files)); e.target.value = ''; };
+// Map uploaden: alleen de inhoud, niet de gekozen map zelf
+$('#in-folder').onchange = e => {
+  uploadList(toList(e.target.files).map(i => ({ ...i, path: i.path.split('/').slice(1).join('/') })).filter(i => i.path));
+  e.target.value = '';
+};
 
 (() => { // Slepen vanuit je bestandsbeheer
   const tree = $('#tree');
