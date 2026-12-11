@@ -7,15 +7,46 @@ const api = async (url, opts = {}) => {
   return d;
 };
 const post = (url, body, method = 'POST') => api(url, { method, body: JSON.stringify(body) });
-function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove('show'), 2800); }
+function toast(msg, ok = false) {
+  const t = $('#toast'); t.textContent = msg; t.classList.toggle('ok', ok); t.classList.add('show');
+  clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove('show'), 2800);
+}
+const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const extOf = p => (p.split('.').pop() || '').toLowerCase();
-const LANG = { html: 'html', css: 'css', js: 'javascript' };
-const ICON = { html: '&lt;&gt;', css: '#', js: 'JS' };
+const HIDDEN = new Set(['.git', 'node_modules', '.DS_Store', 'Thumbs.db']);
+const fmtSize = b => b < 1024 ? b + ' B' : b < 1048576 ? (b / 1024).toFixed(1) + ' KB' : (b / 1048576).toFixed(1) + ' MB';
+const rawUrl = (p, extra = '') => '/api/raw?path=' + encodeURIComponent(p) + extra;
+
+// Iconen per bestandstype: [label, kleur]
+const FT = {
+  html: ['&lt;&gt;', '#e44d26'], htm: ['&lt;&gt;', '#e44d26'], css: ['#', '#42a5f5'], scss: ['S', '#f06292'], less: ['L', '#4a6fa5'],
+  js: ['JS', '#f1e05a'], mjs: ['JS', '#f1e05a'], jsx: ['JSX', '#61dafb'], ts: ['TS', '#3b9bd6'], tsx: ['TSX', '#3b9bd6'],
+  json: ['{}', '#cbcb41'], md: ['M↓', '#6cb6ff'], txt: ['≡', '#b0b0b0'], log: ['≡', '#808080'], csv: ['▦', '#6bbf59'],
+  py: ['PY', '#4b8bbe'], java: ['J', '#e76f00'], c: ['C', '#659ad2'], h: ['H', '#a074c4'], cpp: ['C++', '#659ad2'], cs: ['C#', '#68217a'],
+  go: ['GO', '#00add8'], rs: ['RS', '#dea584'], php: ['PHP', '#8892bf'], rb: ['RB', '#cc342d'], sql: ['SQL', '#e38c00'],
+  sh: ['$', '#89e051'], bat: ['$', '#89e051'], xml: ['&lt;&gt;', '#ff9800'], yml: ['Y', '#c678dd'], yaml: ['Y', '#c678dd'],
+  toml: ['T', '#9c4221'], ini: ['⚙', '#a0a0a0'], env: ['⚙', '#e5c07b'], pdf: ['PDF', '#e44d4d'], zip: ['ZIP', '#c9a227'],
+};
+const IMG_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif', 'svg']);
+const IMG_SVG = '<svg class="ic" viewBox="0 0 16 16" width="14" height="14"><path d="M2.5 3h11v10h-11z M2.5 11l3.5-3.5 3 3 2-2 2.5 2.5 M10.5 6.2h.01"/></svg>';
+function fileIcon(name) {
+  const e = extOf(name);
+  if (IMG_EXT.has(e)) return `<span class="ico" style="color:#a074c4">${IMG_SVG}</span>`;
+  const [l, c] = FT[e] || ['•', '#9a9a9a'];
+  return `<span class="ico" style="color:${c}">${l}</span>`;
+}
 
 // ---------- State ----------
 const state = { tree: [], open: new Set(JSON.parse(localStorage.getItem('openFolders') || '[]')),
-  tabs: [], active: null, selected: '', models: {}, saved: {} };
+  tabs: [], active: null, selected: '', models: {}, saved: {}, kinds: {}, langs: {} };
 let editor, monaco, saveTimer, previewWin = null;
+
+// Taal bepalen via Monaco (kent honderden bestandstypes)
+function langFor(path) {
+  const name = path.split('/').pop(), ext = '.' + extOf(path), ls = monaco.languages.getLanguages();
+  const l = ls.find(l => l.filenames?.includes(name)) || ls.find(l => l.extensions?.includes(ext));
+  return l ? { id: l.id, name: l.aliases?.[0] || l.id } : { id: 'plaintext', name: 'Platte tekst' };
+}
 
 // ---------- Modal ----------
 function ask(label, value = '') {
@@ -35,17 +66,16 @@ function ask(label, value = '') {
 async function loadTree() { state.tree = await api('/api/tree'); renderTree(); }
 function renderTree() {
   const root = $('#tree'); root.innerHTML = '';
-  if (!state.tree.length) root.innerHTML = '<div class="empty">Nog geen bestanden. Maak er een met de knoppen hierboven.</div>';
+  if (!state.tree.length) root.innerHTML = '<div class="empty">Nog geen bestanden. Maak er een met de knoppen hierboven of sleep bestanden hierheen.</div>';
   (function walk(nodes, depth) {
     for (const n of nodes) {
       const row = document.createElement('div');
       row.className = 'row-item' + (n.path === state.selected ? ' selected' : '') + (n.path === state.active ? ' active' : '');
       row.style.paddingLeft = 6 + depth * 12 + 'px';
-      row.dataset.path = n.path; row.dataset.type = n.type;
       const open = state.open.has(n.path);
       row.innerHTML = n.type === 'folder'
-        ? `<span class="chev ${open ? 'open' : ''}">▶</span><span class="ico folder">${open ? '📂' : '📁'}</span><span class="name">${n.name}</span>`
-        : `<span class="chev"></span><span class="ico ${extOf(n.name)}">${ICON[extOf(n.name)] || ''}</span><span class="name">${n.name}</span>`;
+        ? `<span class="chev ${open ? 'open' : ''}">▶</span><span class="ico folder">${open ? '📂' : '📁'}</span><span class="name">${esc(n.name)}</span>`
+        : `<span class="chev"></span>${fileIcon(n.name)}<span class="name">${esc(n.name)}</span>`;
       row.onclick = () => {
         state.selected = n.path;
         if (n.type === 'folder') { open ? state.open.delete(n.path) : state.open.add(n.path); localStorage.setItem('openFolders', JSON.stringify([...state.open])); renderTree(); }
@@ -59,17 +89,16 @@ function renderTree() {
 }
 $('#tree').oncontextmenu = e => { if (e.target.id === 'tree') { e.preventDefault(); state.selected = ''; renderTree(); showCtx(e, null); } };
 
-// Doelmap voor nieuwe items
 function targetDir() {
   const s = state.selected; if (!s) return '';
-  const find = (nodes) => { for (const n of nodes) { if (n.path === s) return n; if (n.children) { const f = find(n.children); if (f) return f; } } };
+  const find = nodes => { for (const n of nodes) { if (n.path === s) return n; if (n.children) { const f = find(n.children); if (f) return f; } } };
   const n = find(state.tree);
   if (!n) return '';
   return n.type === 'folder' ? n.path : n.path.split('/').slice(0, -1).join('/');
 }
 async function createItem(type) {
   const dir = targetDir();
-  const name = await ask(type === 'file' ? 'Bestandsnaam (.html, .css of .js)' : 'Mapnaam');
+  const name = await ask(type === 'file' ? 'Bestandsnaam (bijv. index.html, app.py, notes.txt)' : 'Mapnaam');
   if (!name) return;
   const p = dir ? dir + '/' + name : name;
   try {
@@ -87,8 +116,12 @@ $('#refresh').onclick = loadTree;
 function showCtx(e, n) {
   const m = $('#ctx');
   const items = [['Nieuw bestand', () => createItem('file')], ['Nieuwe map', () => createItem('folder')]];
-  if (n) items.push('-', ['Naam wijzigen', () => renameItem(n)], ['Verwijderen', () => deleteItem(n)]);
-  m.innerHTML = ''; 
+  if (n) {
+    items.push('-');
+    if (n.type === 'file') items.push(['Downloaden', () => { const a = document.createElement('a'); a.href = rawUrl(n.path, '&download=1'); a.click(); }]);
+    items.push(['Naam wijzigen', () => renameItem(n)], ['Verwijderen', () => deleteItem(n)]);
+  }
+  m.innerHTML = '';
   items.forEach(it => {
     if (it === '-') return m.appendChild(document.createElement('hr'));
     const b = document.createElement('button'); b.textContent = it[0]; b.onclick = () => { hideCtx(); it[1](); }; m.appendChild(b);
@@ -105,7 +138,6 @@ async function renameItem(n) {
   const to = parent ? parent + '/' + name : name;
   try {
     await post('/api/rename', { from: n.path, to });
-    // Tabs bijwerken
     state.tabs.filter(t => t === n.path || t.startsWith(n.path + '/')).forEach(t => closeTab(t, true));
     await loadTree();
     if (n.type === 'file') openFile(to);
@@ -120,24 +152,55 @@ async function deleteItem(n) {
   } catch (e) { toast(e.message); }
 }
 
-// ---------- Tabs & editor ----------
+// ---------- Tabs, editor en viewer ----------
 async function openFile(path) {
-  if (!state.models[path]) {
-    const { content } = await api('/api/file?path=' + encodeURIComponent(path));
-    const model = monaco.editor.createModel(content, LANG[extOf(path)] || 'plaintext');
-    state.models[path] = model; state.saved[path] = content;
-    model.onDidChangeContent(() => { renderTabs(); if ($('#autosave').checked) { clearTimeout(saveTimer); saveTimer = setTimeout(() => save(path), 600); } });
+  try {
+    if (!state.kinds[path]) {
+      const info = await api('/api/file?path=' + encodeURIComponent(path));
+      state.kinds[path] = info;
+      if (info.kind === 'text') {
+        const lang = langFor(path);
+        const model = monaco.editor.createModel(info.content, lang.id);
+        state.models[path] = model; state.saved[path] = info.content; state.langs[path] = lang.name;
+        model.onDidChangeContent(() => { renderTabs(); if ($('#autosave').checked) { clearTimeout(saveTimer); saveTimer = setTimeout(() => save(path), 600); } });
+      }
+    }
+    if (!state.tabs.includes(path)) state.tabs.push(path);
+    activate(path);
+  } catch (e) { toast(e.message); }
+}
+function showViewer(path, info) {
+  const v = $('#viewer'); v.innerHTML = ''; v.classList.remove('hidden');
+  if (info.kind === 'image') {
+    const wrap = document.createElement('div'), img = new Image(), bar = document.createElement('div');
+    wrap.className = 'img-wrap'; bar.className = 'img-info';
+    bar.textContent = fmtSize(info.size);
+    img.onload = () => bar.textContent = `${img.naturalWidth} × ${img.naturalHeight} px · ${fmtSize(info.size)}`;
+    img.onerror = () => bar.textContent = 'Afbeelding kan niet worden geladen';
+    img.src = rawUrl(path, '&t=' + Date.now());
+    wrap.appendChild(img); v.append(wrap, bar);
+  } else {
+    const box = document.createElement('div'), p = document.createElement('p'), a = document.createElement('a');
+    box.className = 'nofile'; p.textContent = `${path.split('/').pop()} (${fmtSize(info.size)}) kan niet in de editor worden getoond.`;
+    a.href = rawUrl(path, '&download=1'); a.textContent = 'Downloaden';
+    box.append(p, a); v.appendChild(box);
   }
-  if (!state.tabs.includes(path)) state.tabs.push(path);
-  activate(path);
 }
 function activate(path) {
   state.active = path; state.selected = path;
-  editor.setModel(state.models[path]);
-  $('#welcome').classList.add('hidden'); $('#editor').style.visibility = 'visible';
+  const info = state.kinds[path];
+  $('#welcome').classList.add('hidden');
+  if (info.kind === 'text') {
+    $('#viewer').classList.add('hidden'); $('#editor').classList.remove('hidden');
+    editor.setModel(state.models[path]); editor.layout(); editor.focus();
+    $('#st-lang').textContent = state.langs[path];
+    const p = editor.getPosition(); $('#st-pos').textContent = `Rg ${p.lineNumber}, Kol ${p.column}`;
+  } else {
+    $('#editor').classList.add('hidden'); showViewer(path, info);
+    $('#st-lang').textContent = info.kind === 'image' ? 'Afbeelding' : 'Binair bestand'; $('#st-pos').textContent = '';
+  }
   $('#crumbs').textContent = path.split('/').join('  ›  ');
-  $('#st-lang').textContent = (LANG[extOf(path)] || '').toUpperCase().replace('JAVASCRIPT', 'JavaScript');
-  renderTabs(); renderTree(); editor.focus();
+  renderTabs(); renderTree();
 }
 const isDirty = p => state.models[p] && state.models[p].getValue() !== state.saved[p];
 function renderTabs() {
@@ -145,7 +208,7 @@ function renderTabs() {
   for (const p of state.tabs) {
     const t = document.createElement('div');
     t.className = 'tab' + (p === state.active ? ' active' : '') + (isDirty(p) ? ' dirty' : '');
-    t.innerHTML = `<span class="ico ${extOf(p)}" style="font-size:10px;font-weight:700">${ICON[extOf(p)]}</span><span>${p.split('/').pop()}</span><span class="x" title="Sluiten"><svg viewBox="0 0 16 16"><path d="M4.5 4.5l7 7m0-7l-7 7"/></svg><i class="dot"></i></span>`;
+    t.innerHTML = `${fileIcon(p)}<span>${esc(p.split('/').pop())}</span><span class="x" title="Sluiten"><svg viewBox="0 0 16 16"><path d="M4.5 4.5l7 7m0-7l-7 7"/></svg><i class="dot"></i></span>`;
     t.onclick = () => activate(p);
     t.onauxclick = e => { if (e.button === 1) closeTab(p); };
     t.querySelector('.x').onclick = e => { e.stopPropagation(); closeTab(p); };
@@ -155,10 +218,14 @@ function renderTabs() {
 function closeTab(p, force) {
   if (!force && isDirty(p) && !confirm(`${p.split('/').pop()} heeft niet-opgeslagen wijzigingen. Toch sluiten?`)) return;
   const i = state.tabs.indexOf(p); state.tabs.splice(i, 1);
-  state.models[p]?.dispose(); delete state.models[p]; delete state.saved[p];
+  state.models[p]?.dispose(); delete state.models[p]; delete state.saved[p]; delete state.kinds[p]; delete state.langs[p];
   if (state.active === p) {
     const next = state.tabs[Math.min(i, state.tabs.length - 1)];
-    if (next) activate(next); else { state.active = null; $('#welcome').classList.remove('hidden'); $('#editor').style.visibility = 'hidden'; $('#crumbs').textContent = ''; $('#st-lang').textContent = ''; $('#st-pos').textContent = ''; }
+    if (next) activate(next);
+    else {
+      state.active = null; $('#welcome').classList.remove('hidden'); $('#editor').classList.add('hidden'); $('#viewer').classList.add('hidden');
+      $('#crumbs').textContent = ''; $('#st-lang').textContent = ''; $('#st-pos').textContent = '';
+    }
   }
   renderTabs(); renderTree();
 }
@@ -174,49 +241,54 @@ async function save(path = state.active) {
 
 // ---------- Live preview ----------
 function openPreview() {
-  const active = state.active;
-  const url = '/preview/' + (active && extOf(active) === 'html' ? active : '');
+  const a = state.active;
+  const url = '/preview/' + (a && /\.html?$/i.test(a) ? a : '');
   if (previewWin && !previewWin.closed) { previewWin.location.href = url; previewWin.focus(); }
   else previewWin = window.open(url, 'live-preview');
   if (!previewWin) toast('Pop-up geblokkeerd: sta pop-ups toe voor deze site');
 }
 $('#btn-preview').onclick = openPreview;
 
-// ---------- Upload ----------
-const OK_EXT = new Set(['html', 'css', 'js']);
+// ---------- Upload (alle bestandstypes) ----------
+// Open tabs verversen na een upload die ze overschreef
+async function refreshOpen(paths) {
+  for (const p of paths) {
+    if (!state.kinds[p]) continue;
+    const fresh = await api('/api/file?path=' + encodeURIComponent(p)).catch(() => null);
+    if (!fresh) continue;
+    state.kinds[p] = fresh;
+    if (fresh.kind === 'text' && state.models[p]) { state.saved[p] = fresh.content; state.models[p].setValue(fresh.content); }
+  }
+  const a = state.active;
+  if (a && paths.includes(a) && state.kinds[a] && state.kinds[a].kind !== 'text') showViewer(a, state.kinds[a]);
+}
 async function uploadList(list) {
   const dir = targetDir();
-  const valid = list.filter(i => OK_EXT.has(extOf(i.path)) && !i.path.split('/').some(s => s.startsWith('.') || s === 'node_modules'));
-  const skipped = list.length - valid.length;
-  if (!valid.length) return toast(`Geen .html, .css of .js bestanden gevonden${skipped ? ` (${skipped} overgeslagen)` : ''}`);
-  let saved = 0, batch = [], size = 0;
-  const flush = async () => {
-    if (!batch.length) return;
-    const r = await post('/api/upload', { files: batch });
-    saved += r.saved;
-    for (const p of r.paths) { const m = state.models[p]; if (m) { const c = batch.find(f => f.path === p).content; state.saved[p] = c; m.setValue(c); } }
-    batch = []; size = 0;
-  };
-  try {
-    for (const { path, file } of valid) {
-      const content = await file.text();
-      batch.push({ path: dir ? dir + '/' + path : path, content }); size += content.length;
-      if (size > 8e6) await flush();
+  const valid = list.filter(i => !i.path.split('/').some(s => HIDDEN.has(s)));
+  if (!valid.length) return toast('Geen bestanden om te uploaden');
+  let next = 0, done = 0, failed = 0; const ok = [];
+  const worker = async () => {
+    while (next < valid.length) {
+      const { path, file } = valid[next++], target = dir ? dir + '/' + path : path;
+      try {
+        const r = await fetch('/api/upload?path=' + encodeURIComponent(target), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+        if (!r.ok) throw new Error(); ok.push(target);
+      } catch { failed++; }
+      $('#st-left').textContent = `Uploaden ${++done}/${valid.length}…`;
     }
-    await flush();
-    if (dir) state.open.add(dir);
-    await loadTree();
-    toast(`${saved} bestand${saved === 1 ? '' : 'en'} geüpload${skipped ? `, ${skipped} overgeslagen (alleen html/css/js)` : ''}`);
-    $('#toast').style.borderLeftColor = '#3fb950';
-  } catch (e) { $('#toast').style.borderLeftColor = ''; toast(e.message); }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, valid.length) }, worker));
+  $('#st-left').textContent = '● Klaar';
+  if (dir) state.open.add(dir);
+  await loadTree(); await refreshOpen(ok);
+  failed ? toast(`${ok.length} geüpload, ${failed} mislukt`) : toast(`${ok.length} bestand${ok.length === 1 ? '' : 'en'} geüpload`, true);
 }
 const toList = files => [...files].map(f => ({ path: f.webkitRelativePath || f.name, file: f }));
 $('#up-files').onclick = () => $('#in-files').click();
 $('#up-folder').onclick = () => $('#in-folder').click();
 for (const id of ['#in-files', '#in-folder']) $(id).onchange = e => { uploadList(toList(e.target.files)); e.target.value = ''; };
 
-// Slepen vanuit je bestandsbeheer (bestanden en mappen)
-(() => {
+(() => { // Slepen vanuit je bestandsbeheer
   const tree = $('#tree');
   ['dragenter', 'dragover'].forEach(ev => tree.addEventListener(ev, e => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); tree.classList.add('dropping'); } }));
   tree.addEventListener('dragleave', e => { if (!tree.contains(e.relatedTarget)) tree.classList.remove('dropping'); });
@@ -225,7 +297,7 @@ for (const id of ['#in-files', '#in-folder']) $(id).onchange = e => { uploadList
     const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
     const list = [];
     const walk = async (en, prefix) => {
-      if (en.name.startsWith('.') || en.name === 'node_modules') return;
+      if (HIDDEN.has(en.name)) return;
       if (en.isFile) list.push({ path: prefix + en.name, file: await new Promise((res, rej) => en.file(res, rej)) });
       else {
         const rd = en.createReader(); let part;
@@ -264,7 +336,7 @@ require(['vs/editor/editor.main'], async () => {
     fontFamily: 'Consolas, "Courier New", monospace', scrollBeyondLastLine: false, tabSize: 2,
     renderWhitespace: 'selection', smoothScrolling: true, cursorSmoothCaretAnimation: 'on', bracketPairColorization: { enabled: true },
   });
-  $('#editor').style.visibility = 'hidden';
+  $('#editor').classList.add('hidden');
   editor.onDidChangeCursorPosition(e => $('#st-pos').textContent = `Rg ${e.position.lineNumber}, Kol ${e.position.column}`);
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => save());
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyP, openPreview);

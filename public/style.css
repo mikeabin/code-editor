@@ -94,3 +94,14 @@ button.ghost:hover { background: #ffffff26; }
 .tab.dirty .x svg { display: none; } .tab.dirty .x .dot { display: block; }
 .tab.dirty:hover .x svg { display: block; } .tab.dirty:hover .x .dot { display: none; }
 #tree.dropping { outline: 1px dashed var(--accent); outline-offset: -3px; background: #007acc18; }
+
+#toast.ok { border-left-color: #3fb950; }
+#viewer { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+#viewer .img-wrap { flex: 1; min-height: 0; display: grid; place-items: center; overflow: auto; padding: 24px;
+  background: repeating-conic-gradient(#262626 0% 25%, #202020 0% 50%) 50% / 20px 20px; }
+#viewer img { max-width: 100%; max-height: 100%; display: block; box-shadow: 0 2px 14px #0007; }
+#viewer .img-info { height: 24px; display: flex; align-items: center; padding: 0 16px; color: var(--muted); border-top: 1px solid var(--border); flex: none; }
+#viewer .nofile { flex: 1; display: grid; place-content: center; text-align: center; gap: 14px; color: var(--muted); }
+#viewer .nofile a { justify-self: center; background: var(--accent); color: #fff; padding: 5px 16px; border-radius: 3px; text-decoration: none; }
+.row-item .ico svg { display: inline-block; vertical-align: middle; }
+.tab .ico { font-size: 10px; font-weight: 700; width: auto; margin: 0; }
