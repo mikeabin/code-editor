@@ -1,0 +1,18 @@
+body {
+  font-family: system-ui, sans-serif;
+  display: grid;
+  place-content: center;
+  min-height: 100vh;
+  margin: 0;
+  background: #14213d;
+  color: #fff;
+  text-align: center;
+}
+button {
+  padding: .6rem 1.2rem;
+  border: 0;
+  border-radius: 6px;
+  background: #fca311;
+  font-size: 1rem;
+  cursor: pointer;
+}

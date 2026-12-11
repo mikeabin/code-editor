@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Web Code Editor</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <div id="titlebar">
+      <span class="menu-dots"><i></i><i></i><i></i></span>
+      <span id="title">Web Code Editor</span>
+      <button id="btn-preview" class="primary" title="Open live preview (Ctrl+Alt+P)">▶ Live preview</button>
+    </div>
+    <div id="main">
+      <nav id="activitybar">
+        <button class="active" title="Verkenner">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5"/></svg>
+        </button>
+      </nav>
+      <aside id="sidebar">
+        <div id="sidebar-head">
+          <span>VERKENNER</span>
+          <span class="actions">
+            <button id="new-file" title="Nieuw bestand">＋📄</button>
+            <button id="new-folder" title="Nieuwe map">＋📁</button>
+            <button id="refresh" title="Vernieuwen">⟳</button>
+          </span>
+        </div>
+        <div id="tree"></div>
+      </aside>
+      <div id="resizer"></div>
+      <section id="editor-area">
+        <div id="tabs"></div>
+        <div id="crumbs"></div>
+        <div id="editor"></div>
+        <div id="welcome">
+          <h2>Web Code Editor</h2>
+          <p>Open een bestand links om te beginnen.</p>
+          <p><kbd>Ctrl</kbd>+<kbd>S</kbd> opslaan &nbsp; <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>P</kbd> live preview</p>
+        </div>
+      </section>
+    </div>
+    <footer id="statusbar">
+      <span id="st-left">● Klaar</span>
+      <span class="spacer"></span>
+      <label class="st-item"><input type="checkbox" id="autosave" checked> Auto-opslaan</label>
+      <span id="st-pos" class="st-item"></span>
+      <span id="st-lang" class="st-item"></span>
+    </footer>
+  </div>
+  <div id="ctx" class="hidden"></div>
+  <div id="modal" class="hidden"><div class="box"><label id="modal-label"></label><input id="modal-input" spellcheck="false"><div class="row"><button id="modal-cancel">Annuleren</button><button id="modal-ok" class="primary">OK</button></div></div></div>
+  <div id="toast"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/loader.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
