@@ -9,8 +9,8 @@
 <body>
   <div id="app">
     <div id="titlebar">
-      <span class="menu-dots"><i></i><i></i><i></i></span>
       <span id="title">Web Code Editor</span>
+      <button id="btn-download" class="ghost" title="Download project als zip"><svg class="ic" viewBox="0 0 16 16" width="16" height="16"><path d="M8 2.5V11 M4.5 7.5L8 11l3.5-3.5 M2.5 11v2.5h11V11"/></svg> Download zip</button>
       <button id="btn-preview" class="primary" title="Open live preview (Ctrl+Alt+P)">▶ Live preview</button>
     </div>
     <div id="main">
@@ -23,10 +23,14 @@
         <div id="sidebar-head">
           <span>VERKENNER</span>
           <span class="actions">
-            <button id="new-file" title="Nieuw bestand">＋📄</button>
-            <button id="new-folder" title="Nieuwe map">＋📁</button>
-            <button id="refresh" title="Vernieuwen">⟳</button>
+            <button id="new-file" title="Nieuw bestand"><svg class="ic" viewBox="0 0 16 16" width="16" height="16"><path d="M9 1.5H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5.5z M9 1.5v4h4 M8 8v4 M6 10h4"/></svg></button>
+            <button id="new-folder" title="Nieuwe map"><svg class="ic" viewBox="0 0 16 16" width="16" height="16"><path d="M2 4a1 1 0 0 1 1-1h3l1.5 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z M8 7v4 M6 9h4"/></svg></button>
+            <button id="up-files" title="Bestanden uploaden"><svg class="ic" viewBox="0 0 16 16" width="16" height="16"><path d="M8 11V2.5 M4.5 6L8 2.5 11.5 6 M2.5 11v2.5h11V11"/></svg></button>
+            <button id="up-folder" title="Map uploaden"><svg class="ic" viewBox="0 0 16 16" width="16" height="16"><path d="M2 4a1 1 0 0 1 1-1h3l1.5 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z M8 11V7 M6.2 8.6L8 6.8l1.8 1.8"/></svg></button>
+            <button id="refresh" title="Vernieuwen"><svg class="ic" viewBox="0 0 16 16" width="16" height="16"><path d="M13 8a5 5 0 1 1-1.5-3.5 M13 2.5v3h-3"/></svg></button>
           </span>
+          <input type="file" id="in-files" multiple hidden>
+          <input type="file" id="in-folder" webkitdirectory hidden>
         </div>
         <div id="tree"></div>
       </aside>

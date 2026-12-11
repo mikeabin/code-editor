@@ -145,7 +145,7 @@ function renderTabs() {
   for (const p of state.tabs) {
     const t = document.createElement('div');
     t.className = 'tab' + (p === state.active ? ' active' : '') + (isDirty(p) ? ' dirty' : '');
-    t.innerHTML = `<span class="ico ${extOf(p)}" style="font-size:10px;font-weight:700">${ICON[extOf(p)]}</span><span>${p.split('/').pop()}</span><span class="x">×</span>`;
+    t.innerHTML = `<span class="ico ${extOf(p)}" style="font-size:10px;font-weight:700">${ICON[extOf(p)]}</span><span>${p.split('/').pop()}</span><span class="x" title="Sluiten"><svg viewBox="0 0 16 16"><path d="M4.5 4.5l7 7m0-7l-7 7"/></svg><i class="dot"></i></span>`;
     t.onclick = () => activate(p);
     t.onauxclick = e => { if (e.button === 1) closeTab(p); };
     t.querySelector('.x').onclick = e => { e.stopPropagation(); closeTab(p); };
@@ -181,6 +181,68 @@ function openPreview() {
   if (!previewWin) toast('Pop-up geblokkeerd: sta pop-ups toe voor deze site');
 }
 $('#btn-preview').onclick = openPreview;
+
+// ---------- Upload ----------
+const OK_EXT = new Set(['html', 'css', 'js']);
+async function uploadList(list) {
+  const dir = targetDir();
+  const valid = list.filter(i => OK_EXT.has(extOf(i.path)) && !i.path.split('/').some(s => s.startsWith('.') || s === 'node_modules'));
+  const skipped = list.length - valid.length;
+  if (!valid.length) return toast(`Geen .html, .css of .js bestanden gevonden${skipped ? ` (${skipped} overgeslagen)` : ''}`);
+  let saved = 0, batch = [], size = 0;
+  const flush = async () => {
+    if (!batch.length) return;
+    const r = await post('/api/upload', { files: batch });
+    saved += r.saved;
+    for (const p of r.paths) { const m = state.models[p]; if (m) { const c = batch.find(f => f.path === p).content; state.saved[p] = c; m.setValue(c); } }
+    batch = []; size = 0;
+  };
+  try {
+    for (const { path, file } of valid) {
+      const content = await file.text();
+      batch.push({ path: dir ? dir + '/' + path : path, content }); size += content.length;
+      if (size > 8e6) await flush();
+    }
+    await flush();
+    if (dir) state.open.add(dir);
+    await loadTree();
+    toast(`${saved} bestand${saved === 1 ? '' : 'en'} geüpload${skipped ? `, ${skipped} overgeslagen (alleen html/css/js)` : ''}`);
+    $('#toast').style.borderLeftColor = '#3fb950';
+  } catch (e) { $('#toast').style.borderLeftColor = ''; toast(e.message); }
+}
+const toList = files => [...files].map(f => ({ path: f.webkitRelativePath || f.name, file: f }));
+$('#up-files').onclick = () => $('#in-files').click();
+$('#up-folder').onclick = () => $('#in-folder').click();
+for (const id of ['#in-files', '#in-folder']) $(id).onchange = e => { uploadList(toList(e.target.files)); e.target.value = ''; };
+
+// Slepen vanuit je bestandsbeheer (bestanden en mappen)
+(() => {
+  const tree = $('#tree');
+  ['dragenter', 'dragover'].forEach(ev => tree.addEventListener(ev, e => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); tree.classList.add('dropping'); } }));
+  tree.addEventListener('dragleave', e => { if (!tree.contains(e.relatedTarget)) tree.classList.remove('dropping'); });
+  tree.addEventListener('drop', async e => {
+    e.preventDefault(); tree.classList.remove('dropping');
+    const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+    const list = [];
+    const walk = async (en, prefix) => {
+      if (en.name.startsWith('.') || en.name === 'node_modules') return;
+      if (en.isFile) list.push({ path: prefix + en.name, file: await new Promise((res, rej) => en.file(res, rej)) });
+      else {
+        const rd = en.createReader(); let part;
+        do { part = await new Promise((res, rej) => rd.readEntries(res, rej)); for (const c of part) await walk(c, prefix + en.name + '/'); } while (part.length);
+      }
+    };
+    for (const en of entries) await walk(en, '');
+    uploadList(list);
+  });
+})();
+addEventListener('dragover', e => e.preventDefault()); addEventListener('drop', e => e.preventDefault());
+
+// ---------- Download als zip ----------
+$('#btn-download').onclick = async () => {
+  await Promise.all(state.tabs.filter(isDirty).map(p => save(p)));
+  const a = document.createElement('a'); a.href = '/api/download'; a.download = 'project.zip'; a.click();
+};
 
 // ---------- Sidebar resizen ----------
 (() => {

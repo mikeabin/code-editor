@@ -12,10 +12,7 @@ button:focus-visible, input:focus-visible { outline: 1px solid var(--accent); ou
 #app { display: flex; flex-direction: column; height: 100%; }
 
 #titlebar { height: 32px; background: var(--title); display: flex; align-items: center; padding: 0 10px; gap: 12px; flex: none; }
-#title { flex: 1; text-align: center; color: var(--muted); }
-.menu-dots { display: flex; gap: 6px; }
-.menu-dots i { width: 11px; height: 11px; border-radius: 50%; background: #ff5f57; }
-.menu-dots i:nth-child(2) { background: #febc2e; } .menu-dots i:nth-child(3) { background: #28c840; }
+#title { flex: 1; text-align: left; padding-left: 4px; color: var(--muted); }
 button.primary { background: var(--accent); color: #fff; padding: 3px 12px; border-radius: 3px; }
 button.primary:hover { background: #1b8ad6; }
 
@@ -50,11 +47,7 @@ button.primary:hover { background: #1b8ad6; }
 .tab { display: flex; align-items: center; gap: 8px; padding: 0 12px; min-width: 110px; background: var(--tabbar); color: var(--muted);
   border-right: 1px solid var(--bg); border-top: 1px solid transparent; cursor: pointer; white-space: nowrap; }
 .tab.active { background: var(--tab-act); color: #fff; border-top-color: var(--accent); }
-.tab .x { margin-left: auto; width: 18px; height: 18px; border-radius: 4px; display: grid; place-items: center; font-size: 14px; opacity: 0; }
-.tab:hover .x, .tab.active .x, .tab.dirty .x { opacity: 1; }
-.tab .x:hover { background: #ffffff22; }
-.tab.dirty .x { font-size: 0; } .tab.dirty .x::after { content: "●"; font-size: 12px; }
-.tab.dirty:hover .x::after { content: "×"; font-size: 14px; }
+.tab:hover .x, .tab.active .x, .tab .x:hover { background: #ffffff22; }
 #crumbs { height: 22px; padding: 0 16px; color: var(--muted); display: flex; align-items: center; background: var(--bg); flex: none; }
 #editor { flex: 1; min-height: 0; }
 #welcome { position: absolute; inset: 35px 0 0 0; display: grid; place-content: center; text-align: center; background: var(--bg); color: var(--muted); }
@@ -85,3 +78,19 @@ kbd { background: #333; border: 1px solid #444; border-radius: 3px; padding: 1px
 #toast.show { opacity: 1; transform: none; }
 ::-webkit-scrollbar { width: 10px; height: 10px; } ::-webkit-scrollbar-thumb { background: #79797966; } ::-webkit-scrollbar-thumb:hover { background: #646464b3; }
 @media (max-width: 700px) { #sidebar { width: 190px; } }
+
+svg.ic { fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linecap: round; stroke-linejoin: round; display: block; }
+#sidebar-head .actions button { width: 24px; height: 24px; display: grid; place-items: center; padding: 0; border-radius: 4px; }
+button.ghost { display: flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 3px; background: #ffffff14; }
+button.ghost:hover { background: #ffffff26; }
+#titlebar button { height: 22px; }
+.tab { height: 100%; align-items: center; }
+.tab .x { margin-left: auto; width: 20px; height: 20px; padding: 0; flex: none; border-radius: 4px;
+  display: grid; place-items: center; opacity: 0; }
+.tab .x svg { display: block; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; }
+.tab .x .dot { display: none; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.tab .x:hover { background: #ffffff22; }
+.tab.dirty .x { opacity: 1; }
+.tab.dirty .x svg { display: none; } .tab.dirty .x .dot { display: block; }
+.tab.dirty:hover .x svg { display: block; } .tab.dirty:hover .x .dot { display: none; }
+#tree.dropping { outline: 1px dashed var(--accent); outline-offset: -3px; background: #007acc18; }

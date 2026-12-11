@@ -1,13 +1,14 @@
 const express = require('express');
 const fs = require('fs/promises');
 const path = require('path');
+const archiver = require('archiver');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const WORKSPACE = path.join(__dirname, 'workspace');
 const ALLOWED = new Set(['.html', '.css', '.js']);
 
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '50mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 // Veilig pad binnen de workspace
@@ -64,6 +65,29 @@ app.post('/api/create', wrap(async (req, res) => {
   else { await fs.mkdir(path.dirname(full), { recursive: true }); await fs.writeFile(full, ''); }
   res.json({ ok: true });
 }));
+
+app.post('/api/upload', wrap(async (req, res) => {
+  let saved = 0, skipped = 0; const paths = [];
+  for (const f of req.body.files || []) {
+    const rel = String(f.path).replace(/\\/g, '/').replace(/^\/+/, '');
+    if (rel.split('/').some(p => p.startsWith('.') || p === 'node_modules') || !ALLOWED.has(path.extname(rel).toLowerCase())) { skipped++; continue; }
+    const full = safe(rel);
+    await fs.mkdir(path.dirname(full), { recursive: true });
+    await fs.writeFile(full, String(f.content ?? ''));
+    saved++; paths.push(rel);
+  }
+  if (saved) reloadAll();
+  res.json({ saved, skipped, paths });
+}));
+
+app.get('/api/download', (req, res) => {
+  res.attachment('project.zip');
+  const zip = archiver('zip', { zlib: { level: 9 } });
+  zip.on('error', e => res.destroy(e));
+  zip.pipe(res);
+  zip.glob('**/*', { cwd: WORKSPACE, ignore: ['**/.*', '**/node_modules/**'] });
+  zip.finalize();
+});
 
 app.post('/api/rename', wrap(async (req, res) => {
   const { from, to } = req.body;
