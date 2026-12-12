@@ -361,3 +361,7 @@ $('#btn-install').onclick = async () => {
   installEvt = null; $('#btn-install').classList.add('hidden');
 };
 addEventListener('appinstalled', () => $('#btn-install').classList.add('hidden'));
+
+// ---------- Account ----------
+fetch('/api/auth/me').then(r => r.ok ? r.json() : null).then(d => { if (d) $('#user-name').textContent = d.username; }).catch(() => {});
+$('#btn-logout').onclick = async () => { await fetch('/api/auth/logout', { method: 'POST' }); location.href = '/'; };
