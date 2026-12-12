@@ -105,3 +105,7 @@ button.ghost:hover { background: #ffffff26; }
 #viewer .nofile a { justify-self: center; background: var(--accent); color: #fff; padding: 5px 16px; border-radius: 3px; text-decoration: none; }
 .row-item .ico svg { display: inline-block; vertical-align: middle; }
 .tab .ico { font-size: 10px; font-weight: 700; width: auto; margin: 0; }
+
+#sidebar.has-sel #sidebar-head .actions { opacity: 1; }
+#del-sel:hover { color: #f48771; }
+#tree:focus { outline: none; }

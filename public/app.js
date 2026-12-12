@@ -39,7 +39,7 @@ function fileIcon(name) {
 
 // ---------- State ----------
 const state = { tree: [], open: new Set(JSON.parse(localStorage.getItem('openFolders') || '[]')),
-  tabs: [], active: null, selected: '', models: {}, saved: {}, kinds: {}, langs: {} };
+  tabs: [], active: null, selected: '', sel: new Set(), anchor: '', visible: [], models: {}, saved: {}, kinds: {}, langs: {} };
 let editor, monaco, saveTimer, previewWin = null;
 
 // Taal bepalen via Monaco (kent honderden bestandstypes)
@@ -66,29 +66,46 @@ function ask(label, value = '') {
 // ---------- Bestandsboom ----------
 async function loadTree() { state.tree = await api('/api/tree'); renderTree(); }
 function renderTree() {
-  const root = $('#tree'); root.innerHTML = '';
+  const root = $('#tree'); root.innerHTML = ''; state.visible = [];
   if (!state.tree.length) root.innerHTML = '<div class="empty">Nog geen bestanden. Maak er een met de knoppen hierboven of sleep bestanden hierheen.</div>';
   (function walk(nodes, depth) {
     for (const n of nodes) {
+      state.visible.push(n.path);
       const row = document.createElement('div');
-      row.className = 'row-item' + (n.path === state.selected ? ' selected' : '') + (n.path === state.active ? ' active' : '');
+      row.className = 'row-item' + (state.sel.has(n.path) ? ' selected' : '') + (n.path === state.active ? ' active' : '');
       row.style.paddingLeft = 6 + depth * 12 + 'px';
       const open = state.open.has(n.path);
       row.innerHTML = n.type === 'folder'
         ? `<span class="chev ${open ? 'open' : ''}">▶</span><span class="ico folder">${open ? '📂' : '📁'}</span><span class="name">${esc(n.name)}</span>`
         : `<span class="chev"></span>${fileIcon(n.name)}<span class="name">${esc(n.name)}</span>`;
-      row.onclick = () => {
-        state.selected = n.path;
+      row.onclick = e => {
+        // Shift: reeks selecteren, Ctrl/Cmd: één item aan- of uitzetten
+        if (e.shiftKey && state.anchor) {
+          const a = state.visible.indexOf(state.anchor), b = state.visible.indexOf(n.path);
+          if (a >= 0 && b >= 0) { state.sel = new Set(state.visible.slice(Math.min(a, b), Math.max(a, b) + 1)); state.selected = n.path; return renderTree(); }
+        }
+        if (e.ctrlKey || e.metaKey) {
+          state.sel.has(n.path) ? state.sel.delete(n.path) : state.sel.add(n.path);
+          state.selected = n.path; state.anchor = n.path; return renderTree();
+        }
+        state.sel = new Set([n.path]); state.selected = n.path; state.anchor = n.path;
         if (n.type === 'folder') { open ? state.open.delete(n.path) : state.open.add(n.path); localStorage.setItem('openFolders', JSON.stringify([...state.open])); renderTree(); }
-        else openFile(n.path);
+        else { renderTree(); openFile(n.path); }
       };
-      row.oncontextmenu = e => { e.preventDefault(); state.selected = n.path; renderTree(); showCtx(e, n); };
+      row.oncontextmenu = e => {
+        e.preventDefault();
+        if (!state.sel.has(n.path)) state.sel = new Set([n.path]);
+        state.selected = n.path; state.anchor = n.path; renderTree(); showCtx(e, n);
+      };
       root.appendChild(row);
       if (n.type === 'folder' && open) walk(n.children, depth + 1);
     }
   })(state.tree, 0);
+  state.sel = new Set([...state.sel].filter(p => state.visible.includes(p))); // verdwenen of ingeklapte items deselecteren
+  updateSelUI();
 }
-$('#tree').oncontextmenu = e => { if (e.target.id === 'tree') { e.preventDefault(); state.selected = ''; renderTree(); showCtx(e, null); } };
+$('#tree').oncontextmenu = e => { if (e.target.id === 'tree') { e.preventDefault(); state.selected = ''; state.sel = new Set(); renderTree(); showCtx(e, null); } };
+$('#tree').onclick = e => { if (e.target.id === 'tree') { state.selected = ''; state.sel = new Set(); renderTree(); } };
 
 function targetDir() {
   const s = state.selected; if (!s) return '';
@@ -113,14 +130,52 @@ $('#new-file').onclick = () => createItem('file');
 $('#new-folder').onclick = () => createItem('folder');
 $('#refresh').onclick = loadTree;
 
+// ---------- Meerdere items selecteren en verwijderen ----------
+const delBtn = document.createElement('button');
+delBtn.className = 'hidden';
+delBtn.id = 'del-sel';
+delBtn.innerHTML = '<svg class="ic" viewBox="0 0 16 16" width="16" height="16"><path d="M3 4.5h10 M6.5 4.5V3h3v1.5 M4.5 4.5l.6 8.5h5.8l.6-8.5 M7 7v4 M9 7v4"/></svg>';
+$('#sidebar-head .actions').prepend(delBtn);
+delBtn.onclick = () => deleteSelected();
+function updateSelUI() {
+  const n = state.sel.size;
+  delBtn.classList.toggle('hidden', n === 0);
+  delBtn.title = n > 1 ? `${n} items verwijderen (Delete)` : 'Verwijderen (Delete)';
+  $('#sidebar').classList.toggle('has-sel', n > 0);
+}
+async function deletePaths(paths) {
+  // Staat een map én een bestand erin geselecteerd, dan volstaat het verwijderen van de map
+  const top = paths.filter(p => !paths.some(q => q !== p && p.startsWith(q + '/')));
+  if (!top.length) return;
+  const label = top.length === 1 ? `"${top[0].split('/').pop()}"` : `${top.length} items`;
+  if (!confirm(`${label} verwijderen? Dit kan niet ongedaan worden gemaakt.`)) return;
+  const results = await Promise.allSettled(top.map(p => api('/api/file?path=' + encodeURIComponent(p), { method: 'DELETE' })));
+  top.forEach((p, i) => { if (results[i].status === 'fulfilled') state.tabs.filter(t => t === p || t.startsWith(p + '/')).forEach(t => closeTab(t, true)); });
+  const failed = results.filter(r => r.status === 'rejected').length;
+  state.sel = new Set(); state.selected = '';
+  await loadTree();
+  failed ? toast(`${top.length - failed} verwijderd, ${failed} mislukt`) : toast(`${top.length === 1 ? '1 item' : top.length + ' items'} verwijderd`, true);
+}
+const deleteSelected = () => deletePaths([...state.sel]);
+$('#tree').tabIndex = 0;
+$('#tree').addEventListener('keydown', e => {
+  if (e.key === 'Delete') { e.preventDefault(); deleteSelected(); }
+  else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') { e.preventDefault(); state.sel = new Set(state.visible); renderTree(); }
+  else if (e.key === 'Escape') { state.sel = new Set(); renderTree(); }
+});
+
 // ---------- Contextmenu ----------
 function showCtx(e, n) {
   const m = $('#ctx');
-  const items = [['Nieuw bestand', () => createItem('file')], ['Nieuwe map', () => createItem('folder')]];
-  if (n) {
-    items.push('-');
-    if (n.type === 'file') items.push(['Downloaden', () => { const a = document.createElement('a'); a.href = rawUrl(n.path, '&download=1'); a.click(); }]);
-    items.push(['Naam wijzigen', () => renameItem(n)], ['Verwijderen', () => deleteItem(n)]);
+  let items;
+  if (n && state.sel.size > 1 && state.sel.has(n.path)) items = [[`${state.sel.size} items verwijderen`, deleteSelected]];
+  else {
+    items = [['Nieuw bestand', () => createItem('file')], ['Nieuwe map', () => createItem('folder')]];
+    if (n) {
+      items.push('-');
+      if (n.type === 'file') items.push(['Downloaden', () => { const a = document.createElement('a'); a.href = rawUrl(n.path, '&download=1'); a.click(); }]);
+      items.push(['Naam wijzigen', () => renameItem(n)], ['Verwijderen', () => deleteItem(n)]);
+    }
   }
   m.innerHTML = '';
   items.forEach(it => {
@@ -144,14 +199,7 @@ async function renameItem(n) {
     if (n.type === 'file') openFile(to);
   } catch (e) { toast(e.message); }
 }
-async function deleteItem(n) {
-  if (!(await ask(`Typ "ja" om ${n.name} te verwijderen`))?.toLowerCase().startsWith('j')) return;
-  try {
-    await api('/api/file?path=' + encodeURIComponent(n.path), { method: 'DELETE' });
-    state.tabs.filter(t => t === n.path || t.startsWith(n.path + '/')).forEach(t => closeTab(t, true));
-    await loadTree();
-  } catch (e) { toast(e.message); }
-}
+const deleteItem = n => deletePaths([n.path]);
 
 // ---------- Tabs, editor en viewer ----------
 async function openFile(path) {
@@ -188,7 +236,7 @@ function showViewer(path, info) {
   }
 }
 function activate(path) {
-  state.active = path; state.selected = path;
+  state.active = path; state.selected = path; state.sel = new Set([path]);
   const info = state.kinds[path];
   $('#welcome').classList.add('hidden');
   if (info.kind === 'text') {
