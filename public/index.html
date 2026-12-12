@@ -47,6 +47,18 @@
         <div id="crumbs"></div>
         <div id="viewer" class="hidden"></div>
         <div id="editor"></div>
+        <div id="term" class="hidden">
+          <div id="term-resize"></div>
+          <div id="term-head">
+            <span>TERMINAL</span><span class="spacer"></span>
+            <button id="term-clear" title="Scherm leegmaken">Wissen</button>
+            <button id="term-close" title="Sluiten (Ctrl+`)">✕</button>
+          </div>
+          <div id="term-body">
+            <div id="term-out"></div>
+            <div id="term-line"><span id="term-prompt"></span><input id="term-in" spellcheck="false" autocomplete="off" autocapitalize="none"></div>
+          </div>
+        </div>
         <div id="welcome">
           <h2>Web Code Editor</h2>
           <p>Open een bestand links om te beginnen.</p>
@@ -56,6 +68,7 @@
     </div>
     <footer id="statusbar">
       <span id="st-left">● Klaar</span>
+      <button id="btn-term" class="st-item" title="Terminal (Ctrl+`)">&gt;_ Terminal</button>
       <span class="spacer"></span>
       <label class="st-item"><input type="checkbox" id="autosave" checked> Auto-opslaan</label>
       <span id="st-pos" class="st-item"></span>

@@ -109,3 +109,21 @@ button.ghost:hover { background: #ffffff26; }
 #sidebar.has-sel #sidebar-head .actions { opacity: 1; }
 #del-sel:hover { color: #f48771; }
 #tree:focus { outline: none; }
+
+/* Terminal */
+#welcome { position: static; inset: auto; flex: 1; }
+#btn-term { color: #fff; cursor: pointer; height: 100%; }
+#btn-term:hover { background: #ffffff22; }
+#term { height: 240px; flex: none; display: flex; flex-direction: column; background: var(--bg); border-top: 1px solid var(--border); position: relative; }
+#term-resize { position: absolute; top: -3px; left: 0; right: 0; height: 6px; cursor: row-resize; z-index: 5; }
+#term-resize:hover { background: var(--accent); }
+#term-head { height: 30px; flex: none; display: flex; align-items: center; gap: 4px; padding: 0 10px 0 16px; font-size: 11px; letter-spacing: .5px; }
+#term-head .spacer { flex: 1; }
+#term-head button { padding: 2px 8px; border-radius: 3px; color: var(--muted); }
+#term-head button:hover { background: var(--sel); color: #fff; }
+#term-body { flex: 1; overflow: auto; padding: 2px 16px 8px; font: 13px/1.45 Consolas, "Courier New", monospace; }
+.t-line { white-space: pre-wrap; word-break: break-word; min-height: 1.45em; }
+.t-err { color: #f48771; } .t-muted { color: var(--muted); } .t-dir { color: #6cb6ff; font-weight: 600; } .t-prompt { color: #3fb950; }
+#term-line { display: flex; }
+#term-prompt { color: #3fb950; white-space: pre; }
+#term-in { flex: 1; min-width: 0; background: none; border: 0; outline: 0; color: var(--text); font: inherit; caret-color: #fff; padding: 0; }

@@ -413,3 +413,199 @@ addEventListener('appinstalled', () => $('#btn-install').classList.add('hidden')
 // ---------- Account ----------
 fetch('/api/auth/me').then(r => r.ok ? r.json() : null).then(d => { if (d) $('#user-name').textContent = d.username; }).catch(() => {});
 $('#btn-logout').onclick = async () => { await fetch('/api/auth/logout', { method: 'POST' }); location.href = '/'; };
+
+// ---------- Terminal ----------
+const CMDS = ['cat', 'cd', 'clear', 'cp', 'date', 'echo', 'exit', 'head', 'help', 'ls', 'mkdir', 'mv', 'pwd', 'python', 'python3', 'rm', 'rmdir', 'tail', 'touch', 'tree', 'wc', 'whoami'];
+const HELP = `Beschikbare opdrachten:
+  ls [-a] [-l] [pad]      bestanden tonen
+  cd <map>                naar een map gaan (/ is je hoofdmap)
+  pwd                     huidige map tonen
+  mkdir [-p] <map>        map maken
+  touch <bestand>         leeg bestand maken
+  cat <bestand>           inhoud tonen
+  head / tail [-n N] <b>  begin of einde van een bestand
+  wc <bestand>            regels, woorden en bytes tellen
+  echo tekst [> bestand]  tekst tonen, of naar een bestand schrijven (>> voegt toe)
+  cp [-r] van naar        kopiëren
+  mv van naar             verplaatsen of hernoemen
+  rm [-r] [-f] <pad>      verwijderen (rm -r * wist alles)
+  rmdir <map>             lege map verwijderen
+  tree [map]              mappenstructuur tonen
+  python3 bestand.py      Python uitvoeren (python3 -c "code" kan ook)
+  clear                   scherm leegmaken
+  exit                    terminal sluiten
+
+Tab vult aan, pijltje omhoog/omlaag toont eerdere opdrachten, Ctrl+C stopt een draaiend programma.
+Je kunt opdrachten combineren met && of ;`;
+
+const term = { cwd: '/', hist: [], hi: 0, busy: false, worker: null, cancel: null };
+const termOut = $('#term-out'), termIn = $('#term-in');
+const promptText = () => `${$('#user-name').textContent || 'gebruiker'}@editor:${term.cwd}$ `;
+const updatePrompt = () => { $('#term-prompt').textContent = promptText(); };
+function termRaw(html, cls = '') {
+  const d = document.createElement('div'); d.className = 't-line ' + cls; d.innerHTML = html;
+  termOut.appendChild(d); $('#term-body').scrollTop = 1e9;
+}
+const termPrint = (text, cls = '') => text != null && termRaw(esc(String(text)).replace(/\x1b\[34m([\s\S]*?)\x1b\[0m/g, '<span class="t-dir">$1</span>'), cls);
+
+function toggleTerm(show = $('#term').classList.contains('hidden')) {
+  $('#term').classList.toggle('hidden', !show);
+  if (show) {
+    if (!termOut.childNodes.length) termPrint('Typ help voor een lijst met opdrachten.', 't-muted');
+    updatePrompt(); termIn.focus();
+  }
+  editor?.layout();
+}
+$('#btn-term').onclick = () => toggleTerm();
+$('#term-close').onclick = () => toggleTerm(false);
+$('#term-clear').onclick = () => { termOut.innerHTML = ''; termIn.focus(); };
+$('#term-body').onclick = () => { if (!String(getSelection())) termIn.focus(); };
+addEventListener('keydown', e => { if (e.ctrlKey && e.code === 'Backquote') { e.preventDefault(); toggleTerm(); } });
+$('#term-resize').onmousedown = e => {
+  e.preventDefault();
+  const t = $('#term'), y0 = e.clientY, h0 = t.offsetHeight;
+  const move = ev => { t.style.height = Math.max(100, Math.min(innerHeight - 200, h0 + y0 - ev.clientY)) + 'px'; };
+  const up = () => { removeEventListener('mousemove', move); removeEventListener('mouseup', up); };
+  addEventListener('mousemove', move); addEventListener('mouseup', up);
+};
+
+// Opdrachtregel in woorden knippen: aanhalingstekens, \ en de tekens > >> && ;
+function tokenize(line) {
+  const out = []; let cur = '', q = false, has = false;
+  const push = () => { if (has) out.push({ t: cur, q }); cur = ''; q = false; has = false; };
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === '\\' && i + 1 < line.length) { cur += line[++i]; has = true; }
+    else if (c === "'" || c === '"') {
+      const e = line.indexOf(c, i + 1);
+      if (e < 0) throw new Error('aanhalingsteken niet afgesloten');
+      cur += line.slice(i + 1, e); has = true; q = true; i = e;
+    }
+    else if (/\s/.test(c)) push();
+    else if (c === '&' && line[i + 1] === '&') { push(); out.push({ op: '&&' }); i++; }
+    else if (c === ';') { push(); out.push({ op: ';' }); }
+    else if (c === '|') throw new Error('pipes (|) worden niet ondersteund');
+    else if (c === '>') { push(); const app = line[i + 1] === '>'; out.push({ op: app ? '>>' : '>' }); if (app) i++; }
+    else { cur += c; has = true; }
+  }
+  push();
+  return out;
+}
+
+async function runLine(line) {
+  let toks;
+  try { toks = tokenize(line); } catch (e) { return termPrint('fout: ' + e.message, 't-err'); }
+  const groups = []; let g = { argv: [], redirect: null, before: null };
+  for (let k = 0; k < toks.length; k++) {
+    const t = toks[k];
+    if (t.op === '>' || t.op === '>>') {
+      const nx = toks[++k];
+      if (!nx || nx.op) return termPrint(`fout: bestandsnaam ontbreekt na ${t.op}`, 't-err');
+      g.redirect = { op: t.op, target: nx.t };
+    } else if (t.op) { groups.push(g); g = { argv: [], redirect: null, before: t.op }; }
+    else g.argv.push(t);
+  }
+  groups.push(g);
+  let ok = true;
+  for (const x of groups) {
+    if (!x.argv.length || (x.before === '&&' && !ok)) continue;
+    ok = await runCmd(x);
+  }
+}
+
+async function runCmd({ argv, redirect }) {
+  const name = argv[0].t;
+  try {
+    if (name === 'clear') { termOut.innerHTML = ''; return true; }
+    if (name === 'help') { termPrint(HELP); return true; }
+    if (name === 'exit') { toggleTerm(false); return true; }
+    if (name === 'python3' || name === 'python') {
+      if (redirect) { termPrint('python3: omleiden met > wordt niet ondersteund', 't-err'); return false; }
+      return await runPython(argv.slice(1).map(a => a.t));
+    }
+    const r = await post('/api/term', { cwd: term.cwd, argv, redirect });
+    if (r.out) termPrint(r.out);
+    if (r.err) termPrint(r.err, 't-err');
+    if (r.cwd) { term.cwd = r.cwd; updatePrompt(); }
+    if (r.changed) await afterFsChange(r.touched);
+    return !r.err;
+  } catch (e) { termPrint(e.message, 't-err'); return false; }
+}
+
+// Na een opdracht die bestanden wijzigt: boom verversen, verdwenen bestanden sluiten, open bestanden herladen
+async function afterFsChange(touched = []) {
+  await loadTree();
+  const files = new Set();
+  (function w(ns) { for (const n of ns) n.type === 'file' ? files.add(n.path) : w(n.children); })(state.tree);
+  state.tabs.filter(p => !files.has(p)).forEach(p => closeTab(p, true));
+  await refreshOpen(touched.filter(p => state.kinds[p]));
+}
+
+// Python draait in je browser (Pyodide in een Worker), niet op de server
+async function runPython(args) {
+  if (!args.length) { termPrint('gebruik: python3 bestand.py [argumenten]   of   python3 -c "code"   (python3 --version)', 't-muted'); return true; }
+  const r = await fetch('/api/bundle');
+  if (!r.ok) throw new Error('python3: kan het project niet ophalen');
+  const zip = await r.arrayBuffer();
+  const w = (term.worker ||= new Worker('/pyworker.js'));
+  return new Promise(resolve => {
+    const end = ok => { term.cancel = null; resolve(ok); };
+    term.cancel = () => { w.terminate(); term.worker = null; termPrint('^C', 't-err'); end(false); };
+    w.onmessage = async ({ data: m }) => {
+      if (m.type === 'out') termPrint(m.text);
+      else if (m.type === 'err') termPrint(m.text, 't-err');
+      else if (m.type === 'status') termPrint(m.text, 't-muted');
+      else if (m.type === 'done') { await syncBack(m); end(!m.failed); }
+    };
+    w.onerror = e => { termPrint('python3: ' + (e.message || 'fout in de Python-worker'), 't-err'); w.terminate(); term.worker = null; end(false); };
+    w.postMessage({ type: 'run', args, cwd: term.cwd, zip }, [zip]);
+  });
+}
+// Bestanden die Python heeft gemaakt, gewijzigd of verwijderd terugzetten in je map
+async function syncBack({ changed = [], deleted = [] }) {
+  const paths = [];
+  for (const f of changed) {
+    const r = await fetch('/api/upload?path=' + encodeURIComponent(f.path), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: f.data });
+    if (r.ok) paths.push(f.path);
+  }
+  for (const p of deleted) await fetch('/api/file?path=' + encodeURIComponent(p), { method: 'DELETE' });
+  const n = paths.length + deleted.length;
+  if (n) { termPrint(`(${n} bestand${n === 1 ? '' : 'en'} bijgewerkt)`, 't-muted'); await afterFsChange(paths); }
+}
+
+// Tab-aanvulling
+async function complete() {
+  const pos = termIn.selectionStart, head = termIn.value.slice(0, pos), word = head.match(/\S*$/)[0];
+  const isCmd = head.slice(0, head.length - word.length).trim() === '';
+  let cands, dirPart = '';
+  if (isCmd) cands = CMDS.filter(c => c.startsWith(word));
+  else {
+    try { const r = await api(`/api/complete?cwd=${encodeURIComponent(term.cwd)}&p=${encodeURIComponent(word)}`); cands = r.matches; dirPart = r.dirPart; } catch { return; }
+  }
+  if (!cands.length) return;
+  const base = word.slice(dirPart.length);
+  let common = cands.reduce((a, b) => { let i = 0; while (i < a.length && a[i] === b[i]) i++; return a.slice(0, i); });
+  if (cands.length > 1 && common.length <= base.length) { termPrint(cands.map(c => c.endsWith('/') ? `\x1b[34m${c}\x1b[0m` : c).join('  ')); return; }
+  if (cands.length === 1 && !common.endsWith('/')) common += ' ';
+  const ins = dirPart + common.replace(/ (?!$)/g, '\\ ');
+  termIn.value = termIn.value.slice(0, pos - word.length) + ins + termIn.value.slice(pos);
+  const np = pos - word.length + ins.length; termIn.setSelectionRange(np, np);
+}
+
+async function submit(line) {
+  if (term.busy) return;
+  termRaw(`<span class="t-prompt">${esc(promptText())}</span>${esc(line)}`);
+  if (!line.trim()) return;
+  term.hist.push(line); term.hi = term.hist.length;
+  term.busy = true;
+  try { await runLine(line); } catch (e) { termPrint(e.message, 't-err'); }
+  term.busy = false; updatePrompt();
+}
+termIn.addEventListener('keydown', e => {
+  if (e.key === 'Enter') { const line = termIn.value; termIn.value = ''; submit(line); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); if (term.hi > 0) termIn.value = term.hist[--term.hi]; }
+  else if (e.key === 'ArrowDown') { e.preventDefault(); term.hi = Math.min(term.hi + 1, term.hist.length); termIn.value = term.hist[term.hi] || ''; }
+  else if (e.key === 'Tab') { e.preventDefault(); complete(); }
+  else if (e.ctrlKey && e.key.toLowerCase() === 'c' && term.busy && term.cancel) { e.preventDefault(); term.cancel(); }
+  else if (e.ctrlKey && e.key.toLowerCase() === 'l') { e.preventDefault(); termOut.innerHTML = ''; }
+});

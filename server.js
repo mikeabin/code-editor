@@ -186,6 +186,229 @@ app.get('/api/download', (req, res) => {
   zip.finalize();
 });
 
+// ---------- Terminal (nagebootst in Node: geen echte shell, alleen deze opdrachten) ----------
+const BLUE = s => `\x1b[34m${s}\x1b[0m`;
+const vpath = (cwd, p) => path.posix.resolve(cwd, String(p).replace(/^~(?=\/|$)/, '/')); // '/' = hoofdmap van de gebruiker
+const rp = (c, v) => safe(c.req, v.replace(/^\/+/, ''));
+const flagsOf = args => { const f = new Set(), rest = []; let end = false; for (const a of args) { if (!end && a === '--') end = true; else if (!end && /^-[A-Za-z]+$/.test(a)) for (const x of a.slice(1)) f.add(x); else rest.push(a); } return { f, rest }; };
+const ERR = { ENOENT: 'bestand of map bestaat niet', EEXIST: 'bestaat al', ENOTDIR: 'is geen map', EISDIR: 'is een map', ENOTEMPTY: 'map is niet leeg', EINVAL: 'ongeldige bewerking', ERR_FS_CP_EINVAL: 'kan niet naar zichzelf kopiëren' };
+const fail = (c, cmd, t, e) => c.err.push(`${cmd}: ${t}: ${ERR[e.code] || String(e.message).split(c.req.ws).join('')}`);
+const need = (c, cmd, rest) => rest.length || (c.err.push(`${cmd}: operand ontbreekt`), false);
+const notRoot = v => { if (v === '/') throw new Error('de hoofdmap kan niet worden aangepast'); };
+async function each(c, cmd, targets, fn) {
+  for (const t of targets) { try { await fn(t, vpath(c.cwd, t)); } catch (e) { fail(c, cmd, t, e); } }
+}
+const lineOpts = args => { let n = 10; const files = []; for (let i = 0; i < args.length; i++) { if (args[i] === '-n') n = parseInt(args[++i], 10) || 10; else if (/^-\d+$/.test(args[i])) n = -parseInt(args[i], 10); else files.push(args[i]); } return { n, files }; };
+async function lines(c, cmd, pick) {
+  const { n, files } = lineOpts(c.args);
+  if (!need(c, cmd, files)) return;
+  const out = [];
+  await each(c, cmd, files, async (t, v) => {
+    const txt = (await fs.readFile(rp(c, v), 'utf8')).replace(/\n$/, '');
+    if (files.length > 1) out.push(`==> ${t} <==`);
+    out.push(pick(txt.split('\n'), n).join('\n'));
+  });
+  return { out: out.join('\n') };
+}
+
+const TERM = {
+  async pwd(c) { return { out: c.cwd }; },
+  async whoami(c) { return { out: c.req.user }; },
+  async date() { return { out: new Date().toString() }; },
+  async echo(c) { return { out: c.args.join(' ') }; },
+
+  async cd(c) {
+    const v = vpath(c.cwd, c.args[0] || '/');
+    const st = await fs.stat(rp(c, v)).catch(() => null);
+    if (!st) c.err.push(`cd: ${c.args[0]}: bestand of map bestaat niet`);
+    else if (!st.isDirectory()) c.err.push(`cd: ${c.args[0]}: is geen map`);
+    else c.newCwd = v;
+  },
+
+  async ls(c) {
+    const { f, rest } = flagsOf(c.args), out = [], targets = rest.length ? rest : ['.'];
+    for (const t of targets) {
+      try {
+        const v = vpath(c.cwd, t), r = rp(c, v), st = await fs.stat(r);
+        let items;
+        if (st.isDirectory()) {
+          const names = (await fs.readdir(r)).filter(n => !HIDDEN.has(n) && (f.has('a') || !n.startsWith('.'))).sort((a, b) => a.localeCompare(b));
+          items = await Promise.all(names.map(async n => ({ n, st: await fs.stat(path.join(r, n)) })));
+        } else items = [{ n: path.posix.basename(v), st }];
+        const name = ({ n, st }) => (st.isDirectory() ? BLUE(n) : n);
+        if (targets.length > 1) out.push(`${t}:`);
+        out.push(f.has('l')
+          ? items.map(i => `${i.st.isDirectory() ? 'd' : '-'} ${String(i.st.size).padStart(9)} ${i.st.mtime.toISOString().slice(0, 16).replace('T', ' ')} ${name(i)}`).join('\n')
+          : items.map(name).join('  '));
+      } catch (e) { fail(c, 'ls', t, e); }
+    }
+    return { out: out.filter(Boolean).join('\n') };
+  },
+
+  async mkdir(c) {
+    const { f, rest } = flagsOf(c.args);
+    if (!need(c, 'mkdir', rest)) return;
+    await each(c, 'mkdir', rest, async (t, v) => { notRoot(v); checkName(v); await fs.mkdir(rp(c, v), { recursive: f.has('p') }); c.changed = true; });
+  },
+
+  async touch(c) {
+    if (!need(c, 'touch', c.args)) return;
+    await each(c, 'touch', c.args, async (t, v) => {
+      checkName(v);
+      const r = rp(c, v);
+      if (await fs.access(r).then(() => true, () => false)) { const now = new Date(); await fs.utimes(r, now, now); }
+      else { await fs.writeFile(r, '', { flag: 'wx' }); c.changed = true; }
+    });
+  },
+
+  async rm(c) {
+    const { f, rest } = flagsOf(c.args);
+    if (!need(c, 'rm', rest)) return;
+    await each(c, 'rm', rest, async (t, v) => {
+      notRoot(v);
+      const r = rp(c, v), st = await fs.stat(r).catch(() => null);
+      if (!st) { if (f.has('f')) return; throw Object.assign(new Error(), { code: 'ENOENT' }); }
+      if (st.isDirectory() && !f.has('r') && !f.has('R')) throw Object.assign(new Error(), { code: 'EISDIR' });
+      await fs.rm(r, { recursive: true, force: true });
+      c.changed = true;
+    });
+  },
+
+  async rmdir(c) {
+    if (!need(c, 'rmdir', c.args)) return;
+    await each(c, 'rmdir', c.args, async (t, v) => { notRoot(v); await fs.rmdir(rp(c, v)); c.changed = true; });
+  },
+
+  async mv(c) {
+    const { rest } = flagsOf(c.args);
+    if (rest.length < 2) return void c.err.push('mv: operand ontbreekt (gebruik: mv van naar)');
+    const dest = rest.pop(), dv = vpath(c.cwd, dest), dst = await fs.stat(rp(c, dv)).catch(() => null);
+    if (rest.length > 1 && !dst?.isDirectory()) return void c.err.push(`mv: '${dest}' is geen map`);
+    await each(c, 'mv', rest, async (t, v) => {
+      notRoot(v);
+      const target = dst?.isDirectory() ? path.posix.join(dv, path.posix.basename(v)) : dv;
+      notRoot(target); checkName(target);
+      if (target === v) return;
+      if (target.startsWith(v + '/')) throw new Error('kan een map niet in zichzelf verplaatsen');
+      await fs.rename(rp(c, v), rp(c, target));
+      c.changed = true;
+    });
+  },
+
+  async cp(c) {
+    const { f, rest } = flagsOf(c.args);
+    if (rest.length < 2) return void c.err.push('cp: operand ontbreekt (gebruik: cp van naar)');
+    const dest = rest.pop(), dv = vpath(c.cwd, dest), dst = await fs.stat(rp(c, dv)).catch(() => null);
+    if (rest.length > 1 && !dst?.isDirectory()) return void c.err.push(`cp: '${dest}' is geen map`);
+    await each(c, 'cp', rest, async (t, v) => {
+      notRoot(v);
+      const st = await fs.stat(rp(c, v));
+      if (st.isDirectory() && !f.has('r') && !f.has('R')) throw new Error('is een map (gebruik -r)');
+      const target = dst?.isDirectory() ? path.posix.join(dv, path.posix.basename(v)) : dv;
+      checkName(target);
+      if (target === v || target.startsWith(v + '/')) throw new Error('kan niet naar zichzelf kopiëren');
+      await fs.cp(rp(c, v), rp(c, target), { recursive: true, force: true });
+      c.changed = true;
+    });
+  },
+
+  async cat(c) {
+    if (!need(c, 'cat', c.args)) return;
+    const out = [];
+    await each(c, 'cat', c.args, async (t, v) => {
+      const buf = await fs.readFile(rp(c, v));
+      if (buf.length > 1048576) throw new Error('bestand is te groot (max 1 MB)');
+      if (buf.subarray(0, 8000).includes(0)) throw new Error('binair bestand');
+      out.push(buf.toString('utf8').replace(/\n$/, ''));
+    });
+    return { out: out.join('\n') };
+  },
+
+  head: c => lines(c, 'head', (l, n) => l.slice(0, n)),
+  tail: c => lines(c, 'tail', (l, n) => l.slice(-n)),
+
+  async wc(c) {
+    if (!need(c, 'wc', c.args)) return;
+    const out = [];
+    await each(c, 'wc', c.args, async (t, v) => {
+      const b = await fs.readFile(rp(c, v)), s = b.toString('utf8'), pad = n => String(n).padStart(7);
+      out.push(`${pad((s.match(/\n/g) || []).length)} ${pad(s.split(/\s+/).filter(Boolean).length)} ${pad(b.length)} ${t}`);
+    });
+    return { out: out.join('\n') };
+  },
+
+  async tree(c) {
+    const start = vpath(c.cwd, c.args[0] || '.'), out = [c.args[0] || '.'];
+    let dirs = 0, files = 0;
+    const walk = async (dir, prefix, depth) => {
+      if (depth > 6) return;
+      const list = (await fs.readdir(rp(c, dir), { withFileTypes: true }))
+        .filter(e => !HIDDEN.has(e.name) && !e.name.startsWith('.'))
+        .sort((a, b) => (a.isDirectory() === b.isDirectory() ? a.name.localeCompare(b.name) : a.isDirectory() ? -1 : 1));
+      for (const [i, e] of list.entries()) {
+        const last = i === list.length - 1;
+        out.push(prefix + (last ? '└── ' : '├── ') + (e.isDirectory() ? BLUE(e.name) : e.name));
+        if (e.isDirectory()) { dirs++; await walk(path.posix.join(dir, e.name), prefix + (last ? '    ' : '│   '), depth + 1); } else files++;
+      }
+    };
+    try { await walk(start, '', 0); out.push(`\n${dirs} mappen, ${files} bestanden`); } catch (e) { fail(c, 'tree', c.args[0] || '.', e); return; }
+    return { out: out.join('\n') };
+  },
+};
+
+// * en ? in een bestandsnaam uitbreiden (alleen in het laatste padgedeelte, en niet tussen aanhalingstekens)
+async function expand(c, a) {
+  if (a.q || !/[*?]/.test(a.t)) return [a.t];
+  const v = vpath(c.cwd, a.t), dir = path.posix.dirname(v), pat = path.posix.basename(v);
+  if (/[*?]/.test(dir)) return [a.t];
+  const re = new RegExp('^' + pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+  const names = (await fs.readdir(rp(c, dir)).catch(() => [])).filter(n => re.test(n) && !HIDDEN.has(n) && (pat.startsWith('.') || !n.startsWith('.'))).sort();
+  const prefix = a.t.includes('/') ? path.posix.dirname(a.t) + '/' : '';
+  return names.length ? names.map(n => prefix + n) : [a.t];
+}
+
+app.post('/api/term', wrap(async (req, res) => {
+  const cwd = path.posix.resolve('/', String(req.body.cwd || '/'));
+  const argv = (Array.isArray(req.body.argv) ? req.body.argv : []).slice(0, 200).map(a => ({ t: String(a.t), q: !!a.q }));
+  if (!argv.length) return res.json({ cwd });
+  const cmd = argv[0].t;
+  if (!Object.hasOwn(TERM, cmd)) return res.json({ err: `${cmd}: opdracht niet gevonden (typ help)`, cwd });
+  const c = { req, cwd, args: [], err: [], changed: false, touched: [], newCwd: cwd };
+  for (const a of argv.slice(1)) c.args.push(...await expand(c, a));
+  let out = '';
+  try { out = (await TERM[cmd](c))?.out || ''; } catch (e) { fail(c, cmd, '', e); }
+  const rd = req.body.redirect;
+  if (rd && rd.target) {
+    try {
+      const v = vpath(cwd, String(rd.target));
+      notRoot(v); checkName(v);
+      await fs[rd.op === '>>' ? 'appendFile' : 'writeFile'](rp(c, v), out ? out.replace(/\x1b\[[0-9;]*m/g, '') + '\n' : '');
+      c.changed = true; c.touched.push(v.slice(1)); out = '';
+    } catch (e) { fail(c, cmd, String(rd.target), e); }
+  }
+  if (c.changed) reloadAll(req.user);
+  res.json({ out, err: c.err.join('\n'), cwd: c.newCwd, changed: c.changed, touched: c.touched });
+}));
+
+// Tab-aanvulling voor bestands- en mapnamen
+app.get('/api/complete', wrap(async (req, res) => {
+  const cwd = path.posix.resolve('/', String(req.query.cwd || '/')), p = String(req.query.p || '');
+  const i = p.lastIndexOf('/'), dirPart = i >= 0 ? p.slice(0, i + 1) : '', base = p.slice(i + 1);
+  const list = await fs.readdir(safe(req, vpath(cwd, dirPart || '.').replace(/^\/+/, '')), { withFileTypes: true }).catch(() => []);
+  const matches = list.filter(e => !HIDDEN.has(e.name) && e.name.startsWith(base) && (base.startsWith('.') || !e.name.startsWith('.'))).map(e => e.name + (e.isDirectory() ? '/' : '')).sort();
+  res.json({ dirPart, matches });
+}));
+
+// Hele map als zip, snel gecomprimeerd (voor Python in de browser)
+app.get('/api/bundle', (req, res) => {
+  res.attachment('bundle.zip');
+  const zip = archiver('zip', { zlib: { level: 1 } });
+  zip.on('error', e => res.destroy(e));
+  zip.pipe(res);
+  zip.glob('**/*', { cwd: req.ws, dot: true, ignore: ['**/node_modules/**', '**/.git/**', '**/.DS_Store'] });
+  zip.finalize();
+});
+
 // ---------- Preview ----------
 async function findFavicon(ws) {
   for (const n of ['favicon.ico', 'favicon.png', 'favicon.svg', 'favicon.jpg', 'favicon.gif'])
