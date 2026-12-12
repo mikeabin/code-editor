@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Inloggen · Web Code Editor</title>
+  <link rel="icon" href="/editor-icon.svg" type="image/svg+xml">
+  <meta name="theme-color" content="#1e1e1e">
+  <style>
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body { display: grid; place-items: center; background: #1e1e1e; color: #ccc; font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
+    .card { width: min(380px, 92vw); background: #252526; border: 1px solid #3c3c3c; border-radius: 8px; padding: 28px; box-shadow: 0 10px 40px #0009; }
+    .logo { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
+    .logo img { width: 36px; height: 36px; }
+    .logo h1 { font-size: 18px; font-weight: 600; margin: 0; color: #fff; }
+    .tabs { display: flex; border-bottom: 1px solid #3c3c3c; margin-bottom: 18px; }
+    .tabs button { flex: 1; background: none; border: 0; color: #858585; padding: 8px; font: inherit; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+    .tabs button.on { color: #fff; border-bottom-color: #007acc; }
+    label { display: block; font-size: 12px; margin: 12px 0 5px; color: #9d9d9d; }
+    input { width: 100%; background: #3c3c3c; border: 1px solid transparent; color: #fff; padding: 8px 10px; border-radius: 4px; font: inherit; }
+    input:focus { outline: 0; border-color: #007acc; }
+    .go { width: 100%; margin-top: 20px; background: #007acc; color: #fff; border: 0; padding: 9px; border-radius: 4px; font: inherit; cursor: pointer; }
+    .go:hover { background: #1b8ad6; } .go:disabled { opacity: .6; cursor: wait; }
+    #err { min-height: 20px; margin-top: 12px; color: #f48771; font-size: 13px; }
+    .hint { font-size: 12px; color: #858585; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <form class="card" id="f">
+    <div class="logo"><img src="/editor-icon.svg" alt=""><h1>Web Code Editor</h1></div>
+    <div class="tabs">
+      <button type="button" id="t-login" class="on">Inloggen</button>
+      <button type="button" id="t-reg">Account maken</button>
+    </div>
+    <label for="u">Gebruikersnaam</label>
+    <input id="u" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+    <label for="p">Wachtwoord</label>
+    <input id="p" type="password" autocomplete="current-password" required>
+    <div class="hint" id="hint" hidden>Minstens 6 tekens. Naam: 3-20 tekens (letters, cijfers, - en _).</div>
+    <button class="go" id="go">Inloggen</button>
+    <div id="err" role="alert"></div>
+  </form>
+  <script>
+    let mode = 'login';
+    const $ = s => document.querySelector(s);
+    function setMode(m) {
+      mode = m;
+      $('#t-login').classList.toggle('on', m === 'login'); $('#t-reg').classList.toggle('on', m === 'register');
+      $('#go').textContent = m === 'login' ? 'Inloggen' : 'Account maken';
+      $('#p').autocomplete = m === 'login' ? 'current-password' : 'new-password';
+      $('#hint').hidden = m === 'login'; $('#err').textContent = '';
+    }
+    $('#t-login').onclick = () => setMode('login');
+    $('#t-reg').onclick = () => setMode('register');
+    $('#f').onsubmit = async e => {
+      e.preventDefault(); $('#go').disabled = true; $('#err').textContent = '';
+      try {
+        const r = await fetch('/api/auth/' + mode, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: $('#u').value, password: $('#p').value }) });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || 'Er ging iets mis');
+        location.href = '/';
+      } catch (err) { $('#err').textContent = err.message; $('#go').disabled = false; }
+    };
+  </script>
+</body>
+</html>

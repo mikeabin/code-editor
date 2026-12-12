@@ -2,6 +2,7 @@
 const $ = s => document.querySelector(s);
 const api = async (url, opts = {}) => {
   const r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  if (r.status === 401) { location.href = '/'; throw new Error('Sessie verlopen, log opnieuw in'); }
   const d = await r.json();
   if (!r.ok) throw new Error(d.error || 'Fout');
   return d;
