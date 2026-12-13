@@ -86,7 +86,9 @@ onmessage = async ({ data }) => {
     }
     py.setStdout({ batched: t => send({ type: 'out', text: t }) });
     py.setStderr({ batched: t => send({ type: 'err', text: t.split('/work/').join('/') }) });
-    py.setStdin({ stdin: () => null }); // input() geeft een EOFError
+    // Invoer uit een pipe of < bestand: regel voor regel; zonder invoer geeft input() een EOFError
+    const invoer = data.stdin == null || data.stdin === '' ? [] : data.stdin.replace(/\n$/, '').split('\n');
+    py.setStdin({ stdin: () => (invoer.length ? invoer.shift() : null) });
 
     // Het project als /work neerzetten; je terminalmap '/' is hier '/work'
     py.FS.chdir('/'); // niet in /work blijven staan, anders kan die map niet worden gewist

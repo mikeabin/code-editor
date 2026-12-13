@@ -415,7 +415,7 @@ fetch('/api/auth/me').then(r => r.ok ? r.json() : null).then(d => { if (d) $('#u
 $('#btn-logout').onclick = async () => { await fetch('/api/auth/logout', { method: 'POST' }); location.href = '/'; };
 
 // ---------- Terminal ----------
-const CMDS = ['cat', 'cd', 'clear', 'cp', 'date', 'echo', 'exit', 'head', 'help', 'ls', 'mkdir', 'mv', 'pwd', 'python', 'python3', 'rm', 'rmdir', 'tail', 'touch', 'tree', 'wc', 'whoami'];
+const CMDS = ['cat', 'cd', 'clear', 'cp', 'date', 'echo', 'exit', 'find', 'grep', 'head', 'help', 'ls', 'mkdir', 'mv', 'pwd', 'python', 'python3', 'rm', 'rmdir', 'sort', 'tail', 'tee', 'touch', 'tree', 'uniq', 'wc', 'whoami'];
 const HELP = `Beschikbare opdrachten:
   ls [-a] [-l] [pad]      bestanden tonen
   cd <map>                naar een map gaan (/ is je hoofdmap)
@@ -424,7 +424,12 @@ const HELP = `Beschikbare opdrachten:
   touch <bestand>         leeg bestand maken
   cat <bestand>           inhoud tonen
   head / tail [-n N] <b>  begin of einde van een bestand
-  wc <bestand>            regels, woorden en bytes tellen
+  wc [-l -w -c] <bestand> regels, woorden en bytes tellen
+  grep [-i -n -v -c -r] patroon [bestand...]   zoeken (patroon zoals in JavaScript)
+  sort [-r -n -u]         regels sorteren
+  uniq [-c -d -i]         opeenvolgende dubbele regels samenvoegen
+  find [pad] [-name "*.py"] [-type f|d]        bestanden zoeken
+  tee [-a] <bestand>      invoer doorgeven én naar een bestand schrijven
   echo tekst [> bestand]  tekst tonen, of naar een bestand schrijven (>> voegt toe)
   cp [-r] van naar        kopiëren
   mv van naar             verplaatsen of hernoemen
@@ -435,10 +440,15 @@ const HELP = `Beschikbare opdrachten:
   clear                   scherm leegmaken
   exit                    terminal sluiten
 
-Tab vult aan, pijltje omhoog/omlaag toont eerdere opdrachten, Ctrl+C stopt een draaiend programma.
-Je kunt opdrachten combineren met && of ;`;
+Combineren:
+  a | b       de uitvoer van a wordt de invoer van b (ook bij python3: input() leest die)
+  a < bestand een bestand als invoer geven
+  a && b      b alleen als a lukt     a || b   b alleen als a mislukt     a ; b   altijd allebei
+Voorbeelden:  ls | grep css     cat log.txt | sort | uniq -c     python3 spel.py < antwoorden.txt
 
-const term = { cwd: '/', hist: [], hi: 0, busy: false, worker: null, cancel: null };
+Tab vult aan, pijltje omhoog/omlaag toont eerdere opdrachten, Ctrl+C stopt een draaiend programma.`;
+
+const term = { cwd: '/', hist: [], hi: 0, busy: false, worker: null, cancel: null, aborted: false };
 const termOut = $('#term-out'), termIn = $('#term-in');
 const promptText = () => `${$('#user-name').textContent || 'gebruiker'}@editor:${term.cwd}$ `;
 const updatePrompt = () => { $('#term-prompt').textContent = promptText(); };
@@ -469,7 +479,7 @@ $('#term-resize').onmousedown = e => {
   addEventListener('mousemove', move); addEventListener('mouseup', up);
 };
 
-// Opdrachtregel in woorden knippen: aanhalingstekens, \ en de tekens > >> && ;
+// Opdrachtregel in woorden knippen: aanhalingstekens, \ en de tekens | || < > >> && ;
 function tokenize(line) {
   const out = []; let cur = '', q = false, has = false;
   const push = () => { if (has) out.push({ t: cur, q }); cur = ''; q = false; has = false; };
@@ -484,7 +494,8 @@ function tokenize(line) {
     else if (/\s/.test(c)) push();
     else if (c === '&' && line[i + 1] === '&') { push(); out.push({ op: '&&' }); i++; }
     else if (c === ';') { push(); out.push({ op: ';' }); }
-    else if (c === '|') throw new Error('pipes (|) worden niet ondersteund');
+    else if (c === '|') { push(); if (line[i + 1] === '|') { out.push({ op: '||' }); i++; } else out.push({ op: '|' }); }
+    else if (c === '<') { push(); out.push({ op: '<' }); }
     else if (c === '>') { push(); const app = line[i + 1] === '>'; out.push({ op: app ? '>>' : '>' }); if (app) i++; }
     else { cur += c; has = true; }
   }
@@ -492,44 +503,90 @@ function tokenize(line) {
   return out;
 }
 
-async function runLine(line) {
-  let toks;
-  try { toks = tokenize(line); } catch (e) { return termPrint('fout: ' + e.message, 't-err'); }
-  const groups = []; let g = { argv: [], redirect: null, before: null };
+// Tokens -> reeks pipelines; elke pipeline is een rij opdrachten die met | aan elkaar hangen
+function parseLine(toks) {
+  const pls = []; let pl = { before: null, cmds: [] }, cmd = { argv: [], redirect: null, input: null };
+  const fresh = () => ({ argv: [], redirect: null, input: null });
+  const target = k => { const t = toks[k]; if (!t || t.op) throw new Error(`bestandsnaam ontbreekt na ${toks[k - 1].op}`); return t.t; };
   for (let k = 0; k < toks.length; k++) {
     const t = toks[k];
-    if (t.op === '>' || t.op === '>>') {
-      const nx = toks[++k];
-      if (!nx || nx.op) return termPrint(`fout: bestandsnaam ontbreekt na ${t.op}`, 't-err');
-      g.redirect = { op: t.op, target: nx.t };
-    } else if (t.op) { groups.push(g); g = { argv: [], redirect: null, before: t.op }; }
-    else g.argv.push(t);
+    if (t.op === '>' || t.op === '>>') cmd.redirect = { op: t.op, target: target(++k) };
+    else if (t.op === '<') cmd.input = target(++k);
+    else if (t.op === '|') { if (!cmd.argv.length) throw new Error('opdracht ontbreekt voor |'); pl.cmds.push(cmd); cmd = fresh(); }
+    else if (t.op) { // && || ;
+      if (cmd.argv.length) pl.cmds.push(cmd); else if (pl.cmds.length) throw new Error('opdracht ontbreekt na |');
+      if (pl.cmds.length) pls.push(pl);
+      pl = { before: t.op, cmds: [] }; cmd = fresh();
+    } else cmd.argv.push(t);
   }
-  groups.push(g);
+  if (cmd.argv.length) pl.cmds.push(cmd); else if (pl.cmds.length) throw new Error('opdracht ontbreekt na |');
+  if (pl.cmds.length) pls.push(pl);
+  return pls;
+}
+
+async function runLine(line) {
+  let pls;
+  try { pls = parseLine(tokenize(line)); } catch (e) { return termPrint('fout: ' + e.message, 't-err'); }
   let ok = true;
-  for (const x of groups) {
-    if (!x.argv.length || (x.before === '&&' && !ok)) continue;
-    ok = await runCmd(x);
+  for (const pl of pls) {
+    if (term.aborted) break;
+    if ((pl.before === '&&' && !ok) || (pl.before === '||' && ok)) continue;
+    ok = await runPipeline(pl.cmds);
   }
 }
 
-async function runCmd({ argv, redirect }) {
+// De uitvoer van elke opdracht wordt de invoer van de volgende; alleen de laatste toont zijn uitvoer
+async function runPipeline(cmds) {
+  let stdin = null, ok = true;
+  for (let i = 0; i < cmds.length; i++) {
+    const cmd = cmds[i];
+    if (cmd.input) { stdin = await readInput(cmd.input); if (stdin == null) return false; }
+    const r = await execCmd(cmd, stdin, i < cmds.length - 1 || !!cmd.redirect);
+    if (term.aborted) return false;
+    stdin = r.out; ok = r.ok;
+  }
+  return ok;
+}
+
+// Pad in je eigen mappenstructuur uitrekenen ('/' is je hoofdmap)
+function resolveVirtual(cwd, p) {
+  const parts = p.startsWith('/') || p.startsWith('~') ? [] : cwd.split('/').filter(Boolean);
+  for (const s of p.replace(/^~/, '').split('/')) { if (s === '..') parts.pop(); else if (s && s !== '.') parts.push(s); }
+  return '/' + parts.join('/');
+}
+async function readInput(target) {
+  try {
+    const r = await api('/api/file?path=' + encodeURIComponent(resolveVirtual(term.cwd, target).slice(1)));
+    if (r.kind !== 'text') throw new Error('geen tekstbestand');
+    return r.content;
+  } catch (e) { termPrint(`${target}: ${e.message.charAt(0).toLowerCase() + e.message.slice(1)}`, 't-err'); return null; }
+}
+
+// Voert één opdracht uit. piped = de uitvoer gaat naar een volgende opdracht of bestand (dan niet tonen)
+async function execCmd({ argv, redirect }, stdin, piped) {
   const name = argv[0].t;
   try {
-    if (name === 'clear') { termOut.innerHTML = ''; return true; }
-    if (name === 'help') { termPrint(HELP); return true; }
-    if (name === 'exit') { toggleTerm(false); return true; }
-    if (name === 'python3' || name === 'python') {
-      if (redirect) { termPrint('python3: omleiden met > wordt niet ondersteund', 't-err'); return false; }
-      return await runPython(argv.slice(1).map(a => a.t));
+    if (name === 'clear') { termOut.innerHTML = ''; return { out: '', ok: true }; }
+    if (name === 'exit') { toggleTerm(false); return { out: '', ok: true }; }
+    if (name === 'help' || name === 'python3' || name === 'python') {
+      let out = '', ok = true;
+      if (name === 'help') { out = HELP; if (!piped) termPrint(out); }
+      else ({ out, ok } = await runPython(argv.slice(1).map(a => a.t), { stdin, capture: piped }));
+      if (redirect) { // uitvoer van deze opdrachten laten wegschrijven door de server (cat met invoer)
+        const r = await post('/api/term', { cwd: term.cwd, argv: [{ t: 'cat', q: true }], stdin: out, redirect, piped: true });
+        if (r.err) { termPrint(r.err, 't-err'); ok = false; }
+        if (r.changed) await afterFsChange(r.touched);
+        return { out: '', ok };
+      }
+      return { out, ok };
     }
-    const r = await post('/api/term', { cwd: term.cwd, argv, redirect });
-    if (r.out) termPrint(r.out);
+    const r = await post('/api/term', { cwd: term.cwd, argv, redirect, stdin, piped });
     if (r.err) termPrint(r.err, 't-err');
     if (r.cwd) { term.cwd = r.cwd; updatePrompt(); }
+    if (!piped && r.out) termPrint(r.out);
     if (r.changed) await afterFsChange(r.touched);
-    return !r.err;
-  } catch (e) { termPrint(e.message, 't-err'); return false; }
+    return { out: r.out || '', ok: r.status === 0 };
+  } catch (e) { termPrint(e.message, 't-err'); return { out: '', ok: false }; }
 }
 
 // Na een opdracht die bestanden wijzigt: boom verversen, verdwenen bestanden sluiten, open bestanden herladen
@@ -542,23 +599,23 @@ async function afterFsChange(touched = []) {
 }
 
 // Python draait in je browser (Pyodide in een Worker), niet op de server
-async function runPython(args) {
-  if (!args.length) { termPrint('gebruik: python3 bestand.py [argumenten]   of   python3 -c "code"   (python3 --version)', 't-muted'); return true; }
+async function runPython(args, { stdin = null, capture = false } = {}) {
+  if (!args.length) { termPrint('gebruik: python3 bestand.py [argumenten]   of   python3 -c "code"   (python3 --version)', 't-muted'); return { out: '', ok: true }; }
   const r = await fetch('/api/bundle');
   if (!r.ok) throw new Error('python3: kan het project niet ophalen');
   const zip = await r.arrayBuffer();
-  const w = (term.worker ||= new Worker('/pyworker.js'));
+  const w = (term.worker ||= new Worker('/pyworker.js')), buf = [];
   return new Promise(resolve => {
-    const end = ok => { term.cancel = null; resolve(ok); };
-    term.cancel = () => { w.terminate(); term.worker = null; termPrint('^C', 't-err'); end(false); };
+    const end = ok => { term.cancel = null; resolve({ out: buf.join('\n'), ok }); };
+    term.cancel = () => { term.aborted = true; w.terminate(); term.worker = null; termPrint('^C', 't-err'); end(false); };
     w.onmessage = async ({ data: m }) => {
-      if (m.type === 'out') termPrint(m.text);
+      if (m.type === 'out') capture ? buf.push(m.text) : termPrint(m.text);
       else if (m.type === 'err') termPrint(m.text, 't-err');
       else if (m.type === 'status') termPrint(m.text, 't-muted');
       else if (m.type === 'done') { await syncBack(m); end(!m.failed); }
     };
     w.onerror = e => { termPrint('python3: ' + (e.message || 'fout in de Python-worker'), 't-err'); w.terminate(); term.worker = null; end(false); };
-    w.postMessage({ type: 'run', args, cwd: term.cwd, zip }, [zip]);
+    w.postMessage({ type: 'run', args, cwd: term.cwd, zip, stdin }, [zip]);
   });
 }
 // Bestanden die Python heeft gemaakt, gewijzigd of verwijderd terugzetten in je map
@@ -597,7 +654,7 @@ async function submit(line) {
   termRaw(`<span class="t-prompt">${esc(promptText())}</span>${esc(line)}`);
   if (!line.trim()) return;
   term.hist.push(line); term.hi = term.hist.length;
-  term.busy = true;
+  term.busy = true; term.aborted = false;
   try { await runLine(line); } catch (e) { termPrint(e.message, 't-err'); }
   term.busy = false; updatePrompt();
 }

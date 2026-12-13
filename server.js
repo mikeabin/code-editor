@@ -187,6 +187,7 @@ app.get('/api/download', (req, res) => {
 });
 
 // ---------- Terminal (nagebootst in Node: geen echte shell, alleen deze opdrachten) ----------
+const vm = require('vm');
 const BLUE = s => `\x1b[34m${s}\x1b[0m`;
 const vpath = (cwd, p) => path.posix.resolve(cwd, String(p).replace(/^~(?=\/|$)/, '/')); // '/' = hoofdmap van de gebruiker
 const rp = (c, v) => safe(c.req, v.replace(/^\/+/, ''));
@@ -195,20 +196,57 @@ const ERR = { ENOENT: 'bestand of map bestaat niet', EEXIST: 'bestaat al', ENOTD
 const fail = (c, cmd, t, e) => c.err.push(`${cmd}: ${t}: ${ERR[e.code] || String(e.message).split(c.req.ws).join('')}`);
 const need = (c, cmd, rest) => rest.length || (c.err.push(`${cmd}: operand ontbreekt`), false);
 const notRoot = v => { if (v === '/') throw new Error('de hoofdmap kan niet worden aangepast'); };
-async function each(c, cmd, targets, fn) {
-  for (const t of targets) { try { await fn(t, vpath(c.cwd, t)); } catch (e) { fail(c, cmd, t, e); } }
+async function each(c, cmd, targets, fn, quiet) {
+  for (const t of targets) {
+    try { await fn(t, vpath(c.cwd, t)); } catch (e) { if (!(quiet && e.message === 'binair bestand')) fail(c, cmd, t, e); }
+  }
 }
+const linesOf = t => (t === '' ? [] : t.replace(/\n$/, '').split('\n'));
+const globRe = (pat, ci) => new RegExp('^' + pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', ci ? 'i' : '');
+const collator = new Intl.Collator('nl');
+
+async function readText(c, v) {
+  const buf = await fs.readFile(rp(c, v));
+  if (buf.length > 1048576) throw new Error('bestand is te groot (max 1 MB)');
+  if (buf.subarray(0, 8000).includes(0)) throw new Error('binair bestand');
+  return buf.toString('utf8');
+}
+// Invoer: de opgegeven bestanden, of anders de uitvoer van het vorige commando (pipe of <)
+async function inputs(c, cmd, files, fn, quiet) {
+  if (files.length) return each(c, cmd, files, async (t, v) => fn(t, await readText(c, v)), quiet);
+  if (c.stdin == null) return void c.err.push(`${cmd}: geen invoer (geef een bestand op of gebruik een pipe)`);
+  return fn('', c.stdin);
+}
+
+// Zoeken met een patroon dat de server nooit mag laten vastlopen: maximaal een halve seconde
+function matches(re, lines) {
+  const ctx = vm.createContext({ re, lines, out: [] });
+  try { new vm.Script('for (let i = 0; i < lines.length; i++) out.push(re.test(lines[i]));').runInContext(ctx, { timeout: 500 }); }
+  catch { throw new Error('patroon is te ingewikkeld of te traag'); }
+  return ctx.out;
+}
+
 const lineOpts = args => { let n = 10; const files = []; for (let i = 0; i < args.length; i++) { if (args[i] === '-n') n = parseInt(args[++i], 10) || 10; else if (/^-\d+$/.test(args[i])) n = -parseInt(args[i], 10); else files.push(args[i]); } return { n, files }; };
 async function lines(c, cmd, pick) {
-  const { n, files } = lineOpts(c.args);
-  if (!need(c, cmd, files)) return;
-  const out = [];
-  await each(c, cmd, files, async (t, v) => {
-    const txt = (await fs.readFile(rp(c, v), 'utf8')).replace(/\n$/, '');
+  const { n, files } = lineOpts(c.args), out = [];
+  await inputs(c, cmd, files, async (t, text) => {
     if (files.length > 1) out.push(`==> ${t} <==`);
-    out.push(pick(txt.split('\n'), n).join('\n'));
+    out.push(pick(linesOf(text), n).join('\n'));
   });
   return { out: out.join('\n') };
+}
+
+// Alle bestanden onder de opgegeven paden (voor grep -r)
+async function listFiles(c, targets) {
+  const out = [];
+  const walk = async (v, shown) => {
+    if (out.length >= 2000) return;
+    if (!(await fs.stat(rp(c, v))).isDirectory()) return void out.push(shown);
+    const list = (await fs.readdir(rp(c, v), { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of list) if (!HIDDEN.has(e.name) && !e.name.startsWith('.')) await walk(path.posix.join(v, e.name), shown ? shown.replace(/\/$/, '') + '/' + e.name : e.name);
+  };
+  for (const t of targets) { try { await walk(vpath(c.cwd, t), t === '.' ? '' : t); } catch (e) { fail(c, 'grep', t, e); } }
+  return out;
 }
 
 const TERM = {
@@ -235,11 +273,11 @@ const TERM = {
           const names = (await fs.readdir(r)).filter(n => !HIDDEN.has(n) && (f.has('a') || !n.startsWith('.'))).sort((a, b) => a.localeCompare(b));
           items = await Promise.all(names.map(async n => ({ n, st: await fs.stat(path.join(r, n)) })));
         } else items = [{ n: path.posix.basename(v), st }];
-        const name = ({ n, st }) => (st.isDirectory() ? BLUE(n) : n);
+        const name = ({ n, st }) => (st.isDirectory() && !c.piped ? BLUE(n) : n);
         if (targets.length > 1) out.push(`${t}:`);
         out.push(f.has('l')
           ? items.map(i => `${i.st.isDirectory() ? 'd' : '-'} ${String(i.st.size).padStart(9)} ${i.st.mtime.toISOString().slice(0, 16).replace('T', ' ')} ${name(i)}`).join('\n')
-          : items.map(name).join('  '));
+          : items.map(name).join(c.piped ? '\n' : '  ')); // in een pipe: één naam per regel, zonder kleur
       } catch (e) { fail(c, 'ls', t, e); }
     }
     return { out: out.filter(Boolean).join('\n') };
@@ -313,14 +351,8 @@ const TERM = {
   },
 
   async cat(c) {
-    if (!need(c, 'cat', c.args)) return;
     const out = [];
-    await each(c, 'cat', c.args, async (t, v) => {
-      const buf = await fs.readFile(rp(c, v));
-      if (buf.length > 1048576) throw new Error('bestand is te groot (max 1 MB)');
-      if (buf.subarray(0, 8000).includes(0)) throw new Error('binair bestand');
-      out.push(buf.toString('utf8').replace(/\n$/, ''));
-    });
+    await inputs(c, 'cat', c.args, async (t, text) => { out.push(text.replace(/\n$/, '')); });
     return { out: out.join('\n') };
   },
 
@@ -328,13 +360,104 @@ const TERM = {
   tail: c => lines(c, 'tail', (l, n) => l.slice(-n)),
 
   async wc(c) {
-    if (!need(c, 'wc', c.args)) return;
-    const out = [];
-    await each(c, 'wc', c.args, async (t, v) => {
-      const b = await fs.readFile(rp(c, v)), s = b.toString('utf8'), pad = n => String(n).padStart(7);
-      out.push(`${pad((s.match(/\n/g) || []).length)} ${pad(s.split(/\s+/).filter(Boolean).length)} ${pad(b.length)} ${t}`);
+    const { f, rest } = flagsOf(c.args), out = [];
+    const show = ['l', 'w', 'c'].filter(k => f.has(k)), cols = show.length ? show : ['l', 'w', 'c'];
+    await inputs(c, 'wc', rest, async (t, text) => {
+      const n = { l: t ? (text.match(/\n/g) || []).length : linesOf(text).length, w: text.split(/\s+/).filter(Boolean).length, c: Buffer.byteLength(text) };
+      const nums = cols.map(k => n[k]);
+      out.push((nums.length === 1 ? String(nums[0]) : nums.map(x => String(x).padStart(7)).join(' ')) + (t ? ' ' + t : ''));
     });
     return { out: out.join('\n') };
+  },
+
+  async grep(c) {
+    const { f, rest } = flagsOf(c.args);
+    if (!rest.length) return void c.err.push('grep: patroon ontbreekt (gebruik: grep [-inv] patroon [bestand...])');
+    const pattern = rest.shift();
+    if (pattern.length > 200) return void c.err.push('grep: patroon is te lang');
+    let re;
+    try { re = new RegExp(f.has('F') ? pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : pattern, f.has('i') ? 'i' : ''); }
+    catch { return void c.err.push('grep: ongeldig patroon (reguliere expressies zoals in JavaScript)'); }
+    const recursive = f.has('r') || f.has('R');
+    const files = recursive ? await listFiles(c, rest.length ? rest : ['.']) : rest;
+    if (recursive && !files.length) { c.status = 1; return { out: '' }; }
+    const multi = files.length > 1 || recursive, out = [];
+    let hits = 0;
+    await inputs(c, 'grep', files, async (t, text) => {
+      const ls = linesOf(text), m = matches(re, ls), sel = [];
+      ls.forEach((l, i) => { if (m[i] !== f.has('v')) sel.push([i, l]); });
+      hits += sel.length;
+      const pre = multi && t ? t + ':' : '';
+      if (f.has('l')) { if (sel.length) out.push(t || '(invoer)'); }
+      else if (f.has('c')) out.push(pre + sel.length);
+      else for (const [i, l] of sel) out.push(pre + (f.has('n') ? (i + 1) + ':' : '') + l);
+    }, recursive);
+    if (!hits) c.status = 1; // net als echte grep: geen treffer = "mislukt" (handig met && en ||)
+    return { out: out.join('\n') };
+  },
+
+  async sort(c) {
+    const { f, rest } = flagsOf(c.args);
+    let all = [];
+    await inputs(c, 'sort', rest, async (t, text) => { all.push(...linesOf(text)); });
+    const num = s => parseFloat(s) || 0;
+    all.sort(f.has('n') ? (a, b) => num(a) - num(b) || collator.compare(a, b) : collator.compare);
+    if (f.has('u')) all = all.filter((l, i) => i === 0 || l !== all[i - 1]);
+    if (f.has('r')) all.reverse();
+    return { out: all.join('\n') };
+  },
+
+  async uniq(c) {
+    const { f, rest } = flagsOf(c.args), out = [];
+    await inputs(c, 'uniq', rest.slice(0, 1), async (t, text) => {
+      const key = l => (f.has('i') ? l.toLowerCase() : l);
+      let run = [];
+      const flush = () => { if (run.length && (!f.has('d') || run.length > 1)) out.push(f.has('c') ? `${String(run.length).padStart(7)} ${run[0]}` : run[0]); };
+      for (const l of linesOf(text)) { if (run.length && key(l) !== key(run[0])) { flush(); run = []; } run.push(l); }
+      flush();
+    });
+    return { out: out.join('\n') };
+  },
+
+  async find(c) {
+    const a = c.args; let start = '.', pat = null, ci = false, type = null;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] === '-name' || a[i] === '-iname') { ci = a[i] === '-iname'; pat = a[++i]; }
+      else if (a[i] === '-type') type = a[++i];
+      else if (a[i].startsWith('-')) return void c.err.push(`find: onbekende optie '${a[i]}'`);
+      else start = a[i];
+    }
+    if (pat === undefined || type === undefined) return void c.err.push('find: waarde ontbreekt bij -name of -type');
+    const sv = vpath(c.cwd, start), st = await fs.stat(rp(c, sv)).catch(() => null);
+    if (!st) return void c.err.push(`find: '${start}': bestand of map bestaat niet`);
+    const re = pat != null ? globRe(pat, ci) : null, out = [];
+    const shown = v => { const rel = v === sv ? '' : sv === '/' ? v.slice(1) : v.slice(sv.length + 1); return rel ? (start.endsWith('/') ? start : start + '/') + rel : start; };
+    const ok = (v, dir) => (!re || re.test(path.posix.basename(v))) && (type == null || (type === 'd' ? dir : type === 'f' ? !dir : true));
+    const walk = async (v, depth) => {
+      if (out.length >= 5000 || depth > 20) return;
+      const list = (await fs.readdir(rp(c, v), { withFileTypes: true })).sort((x, y) => x.name.localeCompare(y.name));
+      for (const e of list) {
+        if (HIDDEN.has(e.name)) continue;
+        const w = path.posix.join(v, e.name), dir = e.isDirectory();
+        if (ok(w, dir)) out.push(shown(w));
+        if (dir) await walk(w, depth + 1);
+      }
+    };
+    if (!re && ok(sv, st.isDirectory())) out.push(start);
+    if (st.isDirectory()) await walk(sv, 0);
+    return { out: out.join('\n') };
+  },
+
+  async tee(c) {
+    const { f, rest } = flagsOf(c.args);
+    if (c.stdin == null) return void c.err.push('tee: geen invoer (gebruik een pipe, bijvoorbeeld: ls | tee lijst.txt)');
+    const text = c.stdin ? c.stdin.replace(/\n$/, '') + '\n' : '';
+    await each(c, 'tee', rest, async (t, v) => {
+      notRoot(v); checkName(v);
+      await fs[f.has('a') ? 'appendFile' : 'writeFile'](rp(c, v), text);
+      c.changed = true; c.touched.push(v.slice(1));
+    });
+    return { out: c.stdin.replace(/\n$/, '') };
   },
 
   async tree(c) {
@@ -347,7 +470,7 @@ const TERM = {
         .sort((a, b) => (a.isDirectory() === b.isDirectory() ? a.name.localeCompare(b.name) : a.isDirectory() ? -1 : 1));
       for (const [i, e] of list.entries()) {
         const last = i === list.length - 1;
-        out.push(prefix + (last ? '└── ' : '├── ') + (e.isDirectory() ? BLUE(e.name) : e.name));
+        out.push(prefix + (last ? '└── ' : '├── ') + (e.isDirectory() && !c.piped ? BLUE(e.name) : e.name));
         if (e.isDirectory()) { dirs++; await walk(path.posix.join(dir, e.name), prefix + (last ? '    ' : '│   '), depth + 1); } else files++;
       }
     };
@@ -361,7 +484,7 @@ async function expand(c, a) {
   if (a.q || !/[*?]/.test(a.t)) return [a.t];
   const v = vpath(c.cwd, a.t), dir = path.posix.dirname(v), pat = path.posix.basename(v);
   if (/[*?]/.test(dir)) return [a.t];
-  const re = new RegExp('^' + pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+  const re = globRe(pat);
   const names = (await fs.readdir(rp(c, dir)).catch(() => [])).filter(n => re.test(n) && !HIDDEN.has(n) && (pat.startsWith('.') || !n.startsWith('.'))).sort();
   const prefix = a.t.includes('/') ? path.posix.dirname(a.t) + '/' : '';
   return names.length ? names.map(n => prefix + n) : [a.t];
@@ -370,10 +493,12 @@ async function expand(c, a) {
 app.post('/api/term', wrap(async (req, res) => {
   const cwd = path.posix.resolve('/', String(req.body.cwd || '/'));
   const argv = (Array.isArray(req.body.argv) ? req.body.argv : []).slice(0, 200).map(a => ({ t: String(a.t), q: !!a.q }));
-  if (!argv.length) return res.json({ cwd });
+  if (!argv.length) return res.json({ cwd, status: 0 });
   const cmd = argv[0].t;
-  if (!Object.hasOwn(TERM, cmd)) return res.json({ err: `${cmd}: opdracht niet gevonden (typ help)`, cwd });
-  const c = { req, cwd, args: [], err: [], changed: false, touched: [], newCwd: cwd };
+  if (!Object.hasOwn(TERM, cmd)) return res.json({ err: `${cmd}: opdracht niet gevonden (typ help)`, cwd, status: 127 });
+  const c = { req, cwd, args: [], err: [], changed: false, touched: [], newCwd: cwd, status: 0, piped: !!req.body.piped,
+    stdin: req.body.stdin == null ? null : String(req.body.stdin) };
+  if (c.stdin && c.stdin.length > 5e6) return res.json({ err: `${cmd}: invoer is te groot (max 5 MB)`, cwd, status: 1 });
   for (const a of argv.slice(1)) c.args.push(...await expand(c, a));
   let out = '';
   try { out = (await TERM[cmd](c))?.out || ''; } catch (e) { fail(c, cmd, '', e); }
@@ -387,7 +512,7 @@ app.post('/api/term', wrap(async (req, res) => {
     } catch (e) { fail(c, cmd, String(rd.target), e); }
   }
   if (c.changed) reloadAll(req.user);
-  res.json({ out, err: c.err.join('\n'), cwd: c.newCwd, changed: c.changed, touched: c.touched });
+  res.json({ out, err: c.err.join('\n'), cwd: c.newCwd, changed: c.changed, touched: c.touched, status: c.err.length ? 1 : c.status });
 }));
 
 // Tab-aanvulling voor bestands- en mapnamen
