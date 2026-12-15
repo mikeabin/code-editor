@@ -384,44 +384,7 @@ $('#btn-download').onclick = async () => {
 // ---------- Monaco starten ----------
 require.config({ paths: { vs: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs' } });
 require(['vs/editor/editor.main'], async () => {
-monaco = window.monaco;
-
-// HTML-autocomplete met automatisch sluitende elementen
-
-const htmlTags = 'a abbr address article aside audio b blockquote body button canvas caption code div footer form h1 h2 h3 h4 h5 h6 head header html iframe label li main nav ol p pre script section select small span strong style table tbody td textarea tfoot th thead title tr ul video'.split(' ');
-
-const voidTags = new Set('area base br col embed hr img input link meta source track wbr'.split(' '));
-
-monaco.languages.registerCompletionItemProvider('html', {
-  triggerCharacters: ['<'],
-  provideCompletionItems(model, position) {
-    const line = model.getLineContent(position.lineNumber).slice(0, position.column - 1);
-    const match = line.match(/<([a-zA-Z][\w-]*)?$/);
-    if (!match) return { suggestions: [] };
-
-    const range = new monaco.Range(
-      position.lineNumber,
-      match.index + 1,
-      position.lineNumber,
-      position.column
-    );
-
-    return {
-      suggestions: htmlTags.map(tag => ({
-        label: tag,
-        kind: monaco.languages.CompletionItemKind.Property,
-        filterText: tag,
-        insertText: voidTags.has(tag)
-          ? `${tag}>`
-          : `${tag}>$0</${tag}>`,
-        insertTextRules: voidTags.has(tag)
-          ? monaco.languages.CompletionItemInsertTextRule.None
-          : monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
-        range
-      }))
-    };
-  }
-});
+  monaco = window.monaco;
   editor = monaco.editor.create($('#editor'), {
     theme: 'vs-dark', automaticLayout: true, fontSize: 14, minimap: { enabled: true },
     fontFamily: 'Consolas, "Courier New", monospace', scrollBeyondLastLine: false, tabSize: 2,
