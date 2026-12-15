@@ -430,6 +430,7 @@ const HELP = `Beschikbare opdrachten:
   uniq [-c -d -i]         opeenvolgende dubbele regels samenvoegen
   find [pad] [-name "*.py"] [-type f|d]        bestanden zoeken
   tee [-a] <bestand>      invoer doorgeven én naar een bestand schrijven
+  git <opdracht>          git via GitHub: typ git help (login, clone, status, commit, pull ...)
   echo tekst [> bestand]  tekst tonen, of naar een bestand schrijven (>> voegt toe)
   cp [-r] van naar        kopiëren
   mv van naar             verplaatsen of hernoemen
@@ -439,9 +440,7 @@ const HELP = `Beschikbare opdrachten:
   python3 bestand.py      Python uitvoeren (python3 -c "code" kan ook)
   clear                   scherm leegmaken
   exit                    terminal sluiten
-  tee [-a] <bestand>      invoer doorgeven én naar een bestand schrijven
-  git <opdracht>          git via GitHub: typ git help (login, clone, status, commit, pull ...)
-  
+
 Combineren:
   a | b       de uitvoer van a wordt de invoer van b (ook bij python3: input() leest die)
   a < bestand een bestand als invoer geven
@@ -570,9 +569,9 @@ async function execCmd({ argv, redirect }, stdin, piped) {
   const name = argv[0].t;
   try {
     if (name === 'git') {
-    const sub = argv[1]?.t;
-    if (sub === 'login') return await gitLogin(argv.length > 2);
-    if (['clone', 'pull', 'commit', 'diff', 'log', 'branch', 'checkout', 'switch', 'restore'].includes(sub)) termPrint('(bezig met GitHub…)', 't-muted');
+      const sub = argv[1]?.t;
+      if (sub === 'login') return await gitLogin(argv.length > 2);
+      if (['clone', 'pull', 'commit', 'diff', 'log', 'branch', 'checkout', 'switch', 'restore'].includes(sub)) termPrint('(bezig met GitHub…)', 't-muted');
     }
     if (name === 'clear') { termOut.innerHTML = ''; return { out: '', ok: true }; }
     if (name === 'exit') { toggleTerm(false); return { out: '', ok: true }; }
