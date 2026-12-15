@@ -387,9 +387,6 @@ require(['vs/editor/editor.main'], async () => {
 monaco = window.monaco;
 
 // HTML-autocomplete met automatisch sluitende elementen
-monaco.languages.html.htmlDefaults.setOptions({
-  suggest: { html5: false }
-});
 
 const htmlTags = 'a abbr address article aside audio b blockquote body button canvas caption code div footer form h1 h2 h3 h4 h5 h6 head header html iframe label li main nav ol p pre script section select small span strong style table tbody td textarea tfoot th thead title tr ul video'.split(' ');
 
