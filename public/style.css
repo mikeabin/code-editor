@@ -127,4 +127,4 @@ button.ghost:hover { background: #ffffff26; }
 #term-line { display: flex; }
 #term-prompt { color: #3fb950; white-space: pre; }
 #term-in { flex: 1; min-width: 0; background: none; border: 0; outline: 0; color: var(--text); font: inherit; caret-color: #fff; padding: 0; }
-t-add { color: #3fb950; } .t-del { color: #f48771; } .t-hunk { color: #4fc1ff; }
+.t-add { color: #3fb950; } .t-del { color: #f48771; } .t-hunk { color: #4fc1ff; }
