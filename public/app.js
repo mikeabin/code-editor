@@ -569,6 +569,11 @@ async function readInput(target) {
 async function execCmd({ argv, redirect }, stdin, piped) {
   const name = argv[0].t;
   try {
+    if (name === 'git') {
+    const sub = argv[1]?.t;
+    if (sub === 'login') return await gitLogin(argv.length > 2);
+    if (['clone', 'pull', 'commit', 'diff', 'log', 'branch', 'checkout', 'switch', 'restore'].includes(sub)) termPrint('(bezig met GitHub…)', 't-muted');
+    }
     if (name === 'clear') { termOut.innerHTML = ''; return { out: '', ok: true }; }
     if (name === 'exit') { toggleTerm(false); return { out: '', ok: true }; }
     if (name === 'help' || name === 'python3' || name === 'python') {
@@ -590,6 +595,33 @@ async function execCmd({ argv, redirect }, stdin, piped) {
     if (r.changed) await afterFsChange(r.touched);
     return { out: r.out || '', ok: r.status === 0 };
   } catch (e) { termPrint(e.message, 't-err'); return { out: '', ok: false }; }
+}
+
+// Een verborgen invoerregel (voor je GitHub-token): niet zichtbaar en niet in de geschiedenis
+function askSecret(label) {
+  return new Promise(resolve => {
+    const el = $('#term-prompt'), old = el.textContent;
+    term.secret = true; el.textContent = label; termIn.type = 'password'; termIn.value = ''; termIn.focus();
+    const done = v => { termIn.removeEventListener('keydown', h); term.secret = false; termIn.type = 'text'; termIn.value = ''; el.textContent = old; resolve(v); };
+    const h = e => {
+      if (e.key === 'Enter') { e.preventDefault(); done(termIn.value.trim()); }
+      else if (e.key === 'Escape' || (e.ctrlKey && e.key.toLowerCase() === 'c')) { e.preventDefault(); done(null); }
+    };
+    termIn.addEventListener('keydown', h);
+  });
+}
+async function gitLogin(hasArgs) {
+  if (hasArgs) {
+    term.hist.pop(); term.hi = term.hist.length;
+    termPrint('Typ alleen git login (zonder token erachter): je token wordt dan verborgen ingevoerd.', 't-err');
+    return { out: '', ok: false };
+  }
+  termPrint('Maak een token op github.com > Settings > Developer settings > Fine-grained tokens (recht: Contents = Read and write).', 't-muted');
+  const token = await askSecret('GitHub-token (verborgen): ');
+  if (!token) { termPrint('geannuleerd', 't-muted'); return { out: '', ok: false }; }
+  const r = await post('/api/git/login', { token });
+  termPrint(`Ingelogd bij GitHub als ${r.login}. Het token blijft alleen in het geheugen van de server, tot je git logout typt of uitlogt.`);
+  return { out: '', ok: true };
 }
 
 // Na een opdracht die bestanden wijzigt: boom verversen, verdwenen bestanden sluiten, open bestanden herladen
@@ -662,6 +694,7 @@ async function submit(line) {
   term.busy = false; updatePrompt();
 }
 termIn.addEventListener('keydown', e => {
+  if (term.secret) return;
   if (e.key === 'Enter') { const line = termIn.value; termIn.value = ''; submit(line); }
   else if (e.key === 'ArrowUp') { e.preventDefault(); if (term.hi > 0) termIn.value = term.hist[--term.hi]; }
   else if (e.key === 'ArrowDown') { e.preventDefault(); term.hi = Math.min(term.hi + 1, term.hist.length); termIn.value = term.hist[term.hi] || ''; }
