@@ -415,7 +415,7 @@ fetch('/api/auth/me').then(r => r.ok ? r.json() : null).then(d => { if (d) $('#u
 $('#btn-logout').onclick = async () => { await fetch('/api/auth/logout', { method: 'POST' }); location.href = '/'; };
 
 // ---------- Terminal ----------
-const CMDS = ['cat', 'cd', 'clear', 'cp', 'date', 'echo', 'exit', 'find', 'grep', 'head', 'help', 'ls', 'mkdir', 'mv', 'pwd', 'python', 'python3', 'rm', 'rmdir', 'sort', 'tail', 'tee', 'touch', 'tree', 'uniq', 'wc', 'whoami'];
+const CMDS = ['cat', 'cd', 'clear', 'cp', 'date', 'echo', 'exit', 'find', 'git', 'grep', 'head', 'help', 'ls', 'mkdir', 'mv', 'pwd', 'python', 'python3', 'rm', 'rmdir', 'sort', 'tail', 'tee', 'touch', 'tree', 'uniq', 'wc', 'whoami'];
 const HELP = `Beschikbare opdrachten:
   ls [-a] [-l] [pad]      bestanden tonen
   cd <map>                naar een map gaan (/ is je hoofdmap)
@@ -439,7 +439,9 @@ const HELP = `Beschikbare opdrachten:
   python3 bestand.py      Python uitvoeren (python3 -c "code" kan ook)
   clear                   scherm leegmaken
   exit                    terminal sluiten
-
+  tee [-a] <bestand>      invoer doorgeven én naar een bestand schrijven
+  git <opdracht>          git via GitHub: typ git help (login, clone, status, commit, pull ...)
+  
 Combineren:
   a | b       de uitvoer van a wordt de invoer van b (ook bij python3: input() leest die)
   a < bestand een bestand als invoer geven
@@ -448,7 +450,7 @@ Voorbeelden:  ls | grep css     cat log.txt | sort | uniq -c     python3 spel.py
 
 Tab vult aan, pijltje omhoog/omlaag toont eerdere opdrachten, Ctrl+C stopt een draaiend programma.`;
 
-const term = { cwd: '/', hist: [], hi: 0, busy: false, worker: null, cancel: null, aborted: false };
+const term = { cwd: '/', hist: [], hi: 0, busy: false, worker: null, cancel: null, aborted: false, secret: false };
 const termOut = $('#term-out'), termIn = $('#term-in');
 const promptText = () => `${$('#user-name').textContent || 'gebruiker'}@editor:${term.cwd}$ `;
 const updatePrompt = () => { $('#term-prompt').textContent = promptText(); };
@@ -456,7 +458,8 @@ function termRaw(html, cls = '') {
   const d = document.createElement('div'); d.className = 't-line ' + cls; d.innerHTML = html;
   termOut.appendChild(d); $('#term-body').scrollTop = 1e9;
 }
-const termPrint = (text, cls = '') => text != null && termRaw(esc(String(text)).replace(/\x1b\[34m([\s\S]*?)\x1b\[0m/g, '<span class="t-dir">$1</span>'), cls);
+const ANSI = { 31: 't-del', 32: 't-add', 34: 't-dir', 36: 't-hunk' };
+const termPrint = (text, cls = '') => text != null && termRaw(esc(String(text)).replace(/\x1b\[(31|32|34|36)m([\s\S]*?)\x1b\[0m/g, (m, n, t) => `<span class="${ANSI[n]}">${t}</span>`), cls);
 
 function toggleTerm(show = $('#term').classList.contains('hidden')) {
   $('#term').classList.toggle('hidden', !show);
