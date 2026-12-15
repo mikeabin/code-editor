@@ -39,377 +39,6 @@ app.use((req, res, next) => { req.user = sessions.get(getCookie(req, 'sid')); ne
 const authJson = express.json({ limit: '10kb' });
 const creds = req => ({ name: String(req.body.username || '').trim().toLowerCase(), pw: String(req.body.password || '') });
 
-// ---------- Git via de GitHub API (geen git-programma nodig) ----------
-const zlib = require('zlib');
-const GH = process.env.GITHUB_API || 'https://api.github.com';
-const gitTokens = new Map(); // gebruikersnaam -> { token, login }: alleen in het geheugen, nooit op schijf
-const MAX_FILE = 25 * 1024 * 1024, MAX_FILES = 5000;
-const sha1 = (...parts) => { const h = crypto.createHash('sha1'); parts.forEach(p => h.update(p)); return h.digest('hex'); };
-const blobSha = buf => sha1(`blob ${buf.length}\0`, buf);
-const short = s => String(s).slice(0, 7);
-const GREEN = s => `\x1b[32m${s}\x1b[0m`, RED = s => `\x1b[31m${s}\x1b[0m`, CYAN = s => `\x1b[36m${s}\x1b[0m`;
-const col = (c, f, s) => (c.piped ? s : f(s)); // in een pipe geen kleurcodes
-const refPath = b => b.split('/').map(encodeURIComponent).join('/');
-const checkBranch = b => { if (!/^\w[\w./-]{0,99}$/.test(b) || b.includes('..') || b.endsWith('/') || b.endsWith('.lock')) throw new Error(`ongeldige branchnaam '${b}'`); return b; };
-const validPath = p => { try { checkName(p); return true; } catch { return false; } };
-
-// Eén aanroep naar de GitHub API; het token komt uit het geheugen van de server
-async function gh(c, method, url, body, raw) {
-  const tok = gitTokens.get(c.req.user)?.token;
-  let res;
-  try {
-    res = await fetch(url.startsWith('http') ? url : GH + url, {
-      method, redirect: 'follow', signal: AbortSignal.timeout(60000),
-      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'web-code-editor', 'X-GitHub-Api-Version': '2022-11-28',
-        ...(tok ? { Authorization: `Bearer ${tok}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined });
-  } catch (e) { throw new Error(e.name === 'TimeoutError' ? 'GitHub reageert niet (time-out)' : 'kan GitHub niet bereiken'); }
-  if (res.ok) return raw ? res : res.status === 204 ? {} : res.json();
-  let msg = ''; try { msg = (await res.json()).message || ''; } catch {}
-  if (res.status === 401) throw new Error('GitHub-token ongeldig of verlopen (typ git login)');
-  if (res.status === 403 && /rate limit/i.test(msg)) throw new Error('GitHub-limiet bereikt; probeer het later nog eens (met git login is de limiet veel hoger)');
-  if (res.status === 403) throw new Error(`geen toegang: ${msg || 'controleer de rechten van je token (Contents: Read and write)'}`);
-  if (res.status === 404) throw new Error(tok ? 'niet gevonden (bestaat de repo of branch, en heeft je token toegang?)' : 'niet gevonden (is het een privé repo? typ dan git login)');
-  throw Object.assign(new Error(`GitHub: ${msg || res.status}`), { status: res.status });
-}
-async function pool(items, n, fn) {
-  let i = 0, stop = false;
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
-    while (!stop && i < items.length) { const k = i++; try { await fn(items[k], k); } catch (e) { stop = true; throw e; } }
-  }));
-}
-async function readCapped(res, max) {
-  const chunks = []; let n = 0;
-  for await (const ch of res.body) { n += ch.length; if (n > max) throw new Error('de repo is te groot voor deze editor (max 30 MB)'); chunks.push(ch); }
-  return Buffer.concat(chunks);
-}
-
-// Minimale tar-lezer (GitHub levert repo's als .tar.gz)
-function* untar(buf) {
-  let off = 0, pax = {}, longName = null;
-  const text = (h, s, l) => { const x = h.subarray(s, s + l), z = x.indexOf(0); return x.subarray(0, z < 0 ? l : z).toString('utf8'); };
-  const records = d => { const o = {}; let i = 0; while (i < d.length) { const sp = d.indexOf(32, i); if (sp < 0) break; const len = parseInt(d.subarray(i, sp).toString(), 10); if (!len) break; const rec = d.subarray(sp + 1, i + len - 1).toString('utf8'), eq = rec.indexOf('='); if (eq > 0) o[rec.slice(0, eq)] = rec.slice(eq + 1); i += len; } return o; };
-  while (off + 512 <= buf.length) {
-    const h = buf.subarray(off, off + 512);
-    if (h.every(b => b === 0)) break;
-    const size = parseInt(text(h, 124, 12).trim() || '0', 8) || 0, type = String.fromCharCode(h[156] || 48);
-    let name = text(h, 0, 100);
-    if (text(h, 257, 5) === 'ustar' && h[263] === 48) { const prefix = text(h, 345, 155); if (prefix) name = prefix + '/' + name; }
-    off += 512;
-    const data = buf.subarray(off, off + size); off += Math.ceil(size / 512) * 512;
-    if (type === 'x') pax = records(data);
-    else if (type === 'g') { /* globale kop met o.a. de commit-sha: niet nodig */ }
-    else if (type === 'L') longName = data.toString('utf8').replace(/\0+$/, '');
-    else { if (type === '0') yield { name: pax.path || longName || name, data, mode: parseInt(text(h, 100, 8).trim() || '0', 8) || 0 }; pax = {}; longName = null; }
-  }
-}
-
-function parseRepo(s) {
-  const m = /^(?:https?:\/\/github\.com\/)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(String(s || '').trim());
-  if (!m || /^\.+$/.test(m[1]) || /^\.+$/.test(m[2])) throw new Error('gebruik: git clone eigenaar/repo  (of een https://github.com/eigenaar/repo-link)');
-  return `${m[1]}/${m[2]}`;
-}
-
-// Een git-map herken je aan .git/state.json (verborgen voor verkenner, ls en zip)
-async function findRepo(c) {
-  let v = c.cwd;
-  for (;;) {
-    try { return { root: v, state: JSON.parse(await fs.readFile(rp(c, path.posix.join(v, '.git/state.json')), 'utf8')) }; } catch {}
-    if (v === '/') throw new Error('dit is geen git-map (ga naar een gekloonde map, of typ git clone eigenaar/repo)');
-    v = path.posix.dirname(v);
-  }
-}
-const saveState = (c, repo) => fs.writeFile(rp(c, path.posix.join(repo.root, '.git/state.json')), JSON.stringify(repo.state));
-const absPath = (repo, p) => path.posix.join(repo.root, p);
-
-// Vergelijk je bestanden met de laatste stand van GitHub: state.files[pad] = [blob-sha, grootte, mtime, modus]
-async function changes(c, repo) {
-  const local = new Map(); let big = 0;
-  const walk = async (dirV, rel) => {
-    for (const e of await fs.readdir(rp(c, dirV), { withFileTypes: true })) {
-      if (HIDDEN.has(e.name)) continue;
-      const r = rel ? rel + '/' + e.name : e.name, v = path.posix.join(dirV, e.name);
-      if (e.isDirectory()) await walk(v, r);
-      else if (e.isFile()) {
-        if (local.size >= MAX_FILES) throw new Error(`te veel bestanden (max ${MAX_FILES})`);
-        const st = await fs.stat(rp(c, v));
-        if (st.size > MAX_FILE) big++; else local.set(r, { size: st.size, mtime: Math.round(st.mtimeMs) });
-      }
-    }
-  };
-  await walk(repo.root, '');
-  const base = repo.state.files, added = [], modified = [], deleted = [];
-  for (const [p, l] of local) {
-    const b = base[p];
-    if (!b) added.push(p);
-    else if (b[1] !== l.size || b[2] !== l.mtime) { // pas de inhoud bekijken als grootte of tijd veranderd is
-      if (blobSha(await fs.readFile(rp(c, absPath(repo, p)))) !== b[0]) modified.push(p);
-    }
-  }
-  for (const p of Object.keys(base)) if (!local.has(p)) deleted.push(p);
-  return { added: added.sort(), modified: modified.sort(), deleted: deleted.sort(), local, big };
-}
-const flat = ch => [...ch.added.map(p => ['A', p]), ...ch.modified.map(p => ['M', p]), ...ch.deleted.map(p => ['D', p])];
-
-// Regel-voor-regel verschil (alleen het midden wordt echt vergeleken)
-function diffLines(a, b) {
-  let s = 0; while (s < a.length && s < b.length && a[s] === b[s]) s++;
-  let ea = a.length, eb = b.length; while (ea > s && eb > s && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
-  const x = a.slice(s, ea), y = b.slice(s, eb);
-  if (x.length > 3000 || y.length > 3000) throw new Error('te veel verschillen voor een diff');
-  const L = Array.from({ length: x.length + 1 }, () => new Uint16Array(y.length + 1));
-  for (let i = x.length - 1; i >= 0; i--) for (let j = y.length - 1; j >= 0; j--) L[i][j] = x[i] === y[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
-  const ops = a.slice(0, s).map(t => [' ', t]); let i = 0, j = 0;
-  while (i < x.length && j < y.length) { if (x[i] === y[j]) { ops.push([' ', x[i]]); i++; j++; } else if (L[i + 1][j] >= L[i][j + 1]) ops.push(['-', x[i++]]); else ops.push(['+', y[j++]]); }
-  while (i < x.length) ops.push(['-', x[i++]]);
-  while (j < y.length) ops.push(['+', y[j++]]);
-  for (const t of a.slice(ea)) ops.push([' ', t]);
-  return ops;
-}
-function hunkText(c, ops, ctx = 3) {
-  const show = new Uint8Array(ops.length);
-  ops.forEach((o, k) => { if (o[0] !== ' ') for (let d = -ctx; d <= ctx; d++) if (ops[k + d]) show[k + d] = 1; });
-  const out = []; let la = 1, lb = 1, k = 0;
-  while (k < ops.length) {
-    if (!show[k]) { if (ops[k][0] !== '+') la++; if (ops[k][0] !== '-') lb++; k++; continue; }
-    const sa = la, sb = lb; let na = 0, nb = 0; const body = [];
-    for (; k < ops.length && show[k]; k++) {
-      const [t, s] = ops[k];
-      if (t !== '+') { na++; la++; } if (t !== '-') { nb++; lb++; }
-      body.push(t === '-' ? col(c, RED, '-' + s) : t === '+' ? col(c, GREEN, '+' + s) : ' ' + s);
-    }
-    out.push(col(c, CYAN, `@@ -${sa},${na} +${sb},${nb} @@`), ...body);
-  }
-  return out;
-}
-
-const GIT = {
-  async clone(c, args) {
-    let branch = null; const pos = [];
-    for (let i = 0; i < args.length; i++) { if (args[i] === '-b') branch = args[++i]; else pos.push(args[i]); }
-    const repoName = parseRepo(pos[0]), dest = pos[1] || repoName.split('/')[1], dv = vpath(c.cwd, dest);
-    notRoot(dv); checkName(dv);
-    const st = await fs.stat(rp(c, dv)).catch(() => null);
-    if (st && (!st.isDirectory() || (await fs.readdir(rp(c, dv))).length)) throw new Error(`'${dest}' bestaat al en is niet leeg`);
-    if (!branch) branch = (await gh(c, 'GET', `/repos/${repoName}`)).default_branch;
-    checkBranch(branch);
-    const cm = await gh(c, 'GET', `/repos/${repoName}/commits/${refPath(branch)}`);
-    const gz = await readCapped(await gh(c, 'GET', `/repos/${repoName}/tarball/${cm.sha}`, null, true), 30 * 1024 * 1024);
-    let tar;
-    try { tar = zlib.gunzipSync(gz, { maxOutputLength: 150 * 1024 * 1024 }); } catch { throw new Error('kan het gedownloade archief niet uitpakken (de repo is te groot?)'); }
-    const files = {}; let n = 0, skipped = 0;
-    await fs.mkdir(rp(c, dv), { recursive: true });
-    for (const e of untar(tar)) {
-      const rel = e.name.split('/').slice(1).join('/'); // eerste map in het archief weglaten
-      if (!rel) continue;
-      if (!validPath(rel) || e.data.length > MAX_FILE) { skipped++; continue; }
-      if (++n > MAX_FILES) throw new Error(`de repo heeft te veel bestanden (max ${MAX_FILES})`);
-      const f = rp(c, absPath({ root: dv }, rel));
-      await fs.mkdir(path.dirname(f), { recursive: true });
-      await fs.writeFile(f, e.data);
-      files[rel] = [blobSha(e.data), e.data.length, Math.round((await fs.stat(f)).mtimeMs), e.mode & 0o111 ? '100755' : '100644'];
-    }
-    const repo = { root: dv, state: { repo: repoName, branch, commit: cm.sha, tree: cm.commit.tree.sha, files, staged: [] } };
-    await fs.mkdir(rp(c, path.posix.join(dv, '.git')), { recursive: true });
-    await saveState(c, repo);
-    c.changed = true;
-    return { out: `Gekloond: ${repoName} (branch ${branch}, commit ${short(cm.sha)}) naar ${dv}\n${n} bestanden${skipped ? `, ${skipped} overgeslagen (te groot of ongeldige naam)` : ''}` };
-  },
-
-  async status(c) {
-    const repo = await findRepo(c), s = repo.state, ch = await changes(c, repo), all = flat(ch);
-    const lab = { A: ['nieuw:', GREEN], M: ['gewijzigd:', BLUE], D: ['verwijderd:', RED] };
-    const show = list => list.map(([k, p]) => `  ${col(c, lab[k][1], lab[k][0].padEnd(11))} ${p}`);
-    const staged = all.filter(([, p]) => s.staged?.includes(p)), rest = all.filter(([, p]) => !s.staged?.includes(p));
-    const out = [`Branch ${s.branch} van ${s.repo} (laatste commit ${short(s.commit)})`];
-    if (!all.length) out.push('Geen wijzigingen: alles is gelijk aan GitHub.');
-    else if (staged.length) { out.push('Klaargezet voor de commit (git add):', ...show(staged)); if (rest.length) out.push('Nog niet klaargezet:', ...show(rest)); }
-    else out.push('Wijzigingen (git commit neemt alles mee):', ...show(rest));
-    if (ch.big) out.push(`(${ch.big} bestand${ch.big === 1 ? '' : 'en'} groter dan 25 MB wordt genegeerd)`);
-    return { out: out.join('\n') };
-  },
-
-  async add(c, args) {
-    const repo = await findRepo(c), s = repo.state, all = flat(await changes(c, repo)).map(([, p]) => p), set = new Set(s.staged || []);
-    if (!args.length) throw new Error('geef op wat je wilt klaarzetten (git add bestand, of git add .)');
-    for (const a of args) {
-      const rel = a === '-A' ? '' : path.posix.relative(repo.root, vpath(c.cwd, a)), hit = all.filter(p => !rel || p === rel || p.startsWith(rel + '/'));
-      if (!hit.length) throw new Error(`geen wijzigingen gevonden voor '${a}'`);
-      hit.forEach(p => set.add(p));
-    }
-    s.staged = [...set]; await saveState(c, repo);
-    return { out: `${set.size} bestand${set.size === 1 ? '' : 'en'} klaargezet voor de commit` };
-  },
-
-  async reset(c) { const repo = await findRepo(c); repo.state.staged = []; await saveState(c, repo); return { out: 'Niets meer klaargezet.' }; },
-
-  async diff(c, args) {
-    const repo = await findRepo(c), s = repo.state, ch = await changes(c, repo);
-    const want = args.map(a => path.posix.relative(repo.root, vpath(c.cwd, a)));
-    const all = flat(ch).filter(([, p]) => !want.length || want.some(w => !w || p === w || p.startsWith(w + '/')));
-    if (!all.length) return { out: 'Geen verschillen.' };
-    if (all.length > 20) throw new Error(`${all.length} gewijzigde bestanden: geef een pad op (git diff pad)`);
-    const out = [];
-    for (const [k, p] of all) {
-      if (k === 'A') { out.push(col(c, GREEN, `nieuw bestand: ${p}`)); continue; }
-      if (k === 'D') { out.push(col(c, RED, `verwijderd: ${p}`)); continue; }
-      const blob = await gh(c, 'GET', `/repos/${s.repo}/git/blobs/${s.files[p][0]}`);
-      const oldB = Buffer.from(blob.content, 'base64'), newB = await fs.readFile(rp(c, absPath(repo, p)));
-      out.push(col(c, BLUE, `gewijzigd: ${p}`));
-      if (oldB.includes(0) || newB.includes(0)) { out.push('  (binair bestand)'); continue; }
-      out.push(...hunkText(c, diffLines(linesOf(oldB.toString('utf8')), linesOf(newB.toString('utf8')))));
-    }
-    return { out: out.join('\n') };
-  },
-
-  async restore(c, args) {
-    const repo = await findRepo(c), s = repo.state, ch = await changes(c, repo);
-    if (!args.length) throw new Error('geef op wat je wilt herstellen (git restore bestand)');
-    const want = args.map(a => path.posix.relative(repo.root, vpath(c.cwd, a)));
-    const todo = [...ch.modified, ...ch.deleted].filter(p => want.some(w => !w || p === w || p.startsWith(w + '/')));
-    if (!todo.length) throw new Error('geen wijzigingen om te herstellen (nieuwe bestanden verwijder je met rm)');
-    await pool(todo, 4, async p => {
-      const buf = Buffer.from((await gh(c, 'GET', `/repos/${s.repo}/git/blobs/${s.files[p][0]}`)).content, 'base64'), f = rp(c, absPath(repo, p));
-      await fs.mkdir(path.dirname(f), { recursive: true }); await fs.writeFile(f, buf);
-      s.files[p][2] = Math.round((await fs.stat(f)).mtimeMs); c.touched.push(absPath(repo, p).slice(1));
-    });
-    await saveState(c, repo); c.changed = true;
-    return { out: `${todo.length} bestand${todo.length === 1 ? '' : 'en'} hersteld naar de versie van GitHub` };
-  },
-
-  async commit(c, args) {
-    const repo = await findRepo(c), s = repo.state;
-    let msg = null; for (let i = 0; i < args.length; i++) if (args[i] === '-m' || args[i] === '-am') msg = args[++i];
-    if (!msg || !msg.trim()) throw new Error('commitbericht ontbreekt: git commit -m "tekst"');
-    if (!gitTokens.get(c.req.user)) throw new Error('je moet ingelogd zijn om te kunnen pushen (typ git login)');
-    const ch = await changes(c, repo);
-    let all = flat(ch);
-    if (s.staged?.length) all = all.filter(([, p]) => s.staged.includes(p));
-    if (!all.length) throw new Error('niets te committen');
-    if (all.length > 200) throw new Error(`te veel bestanden voor één commit (${all.length}, max 200): zet er een deel klaar met git add`);
-    const head = (await gh(c, 'GET', `/repos/${s.repo}/git/ref/heads/${refPath(s.branch)}`)).object.sha;
-    if (head !== s.commit) throw new Error('er staan nieuwere wijzigingen op GitHub: typ eerst git pull');
-    const entries = [], fresh = {};
-    await pool(all.filter(([k]) => k !== 'D'), 3, async ([k, p]) => {
-      const buf = await fs.readFile(rp(c, absPath(repo, p)));
-      const r = await gh(c, 'POST', `/repos/${s.repo}/git/blobs`, { content: buf.toString('base64'), encoding: 'base64' });
-      const mode = s.files[p]?.[3] || '100644';
-      entries.push({ path: p, mode, type: 'blob', sha: r.sha });
-      fresh[p] = [r.sha, buf.length, ch.local.get(p).mtime, mode];
-    });
-    for (const [k, p] of all) if (k === 'D') entries.push({ path: p, mode: s.files[p][3] || '100644', type: 'blob', sha: null });
-    const tree = await gh(c, 'POST', `/repos/${s.repo}/git/trees`, { base_tree: s.tree, tree: entries });
-    const commit = await gh(c, 'POST', `/repos/${s.repo}/git/commits`, { message: msg, tree: tree.sha, parents: [s.commit] });
-    try { await gh(c, 'PATCH', `/repos/${s.repo}/git/refs/heads/${refPath(s.branch)}`, { sha: commit.sha, force: false }); }
-    catch (e) { if (e.status === 422 || e.status === 409) throw new Error('GitHub weigerde de push (er zijn nieuwere wijzigingen): typ git pull'); throw e; }
-    const done = new Set(all.map(([, p]) => p));
-    for (const [k, p] of all) { if (k === 'D') delete s.files[p]; else s.files[p] = fresh[p]; }
-    s.commit = commit.sha; s.tree = tree.sha; s.staged = (s.staged || []).filter(p => !done.has(p));
-    await saveState(c, repo);
-    const n = k => all.filter(x => x[0] === k).length;
-    return { out: `[${s.branch} ${short(commit.sha)}] ${msg.split('\n')[0]}\n${n('M')} gewijzigd, ${n('A')} nieuw, ${n('D')} verwijderd: gepusht naar ${s.repo}\nhttps://github.com/${s.repo}/commit/${commit.sha}` };
-  },
-
-  async push() { return { out: 'Niets te pushen: git commit pusht meteen naar GitHub.' }; },
-
-  async pull(c, args) {
-    const force = args.includes('--force') || args.includes('-f');
-    const repo = await findRepo(c), s = repo.state;
-    const head = (await gh(c, 'GET', `/repos/${s.repo}/git/ref/heads/${refPath(s.branch)}`)).object.sha;
-    if (head === s.commit) return { out: 'Al up-to-date.' };
-    const cm = await gh(c, 'GET', `/repos/${s.repo}/git/commits/${head}`);
-    const tr = await gh(c, 'GET', `/repos/${s.repo}/git/trees/${cm.tree.sha}?recursive=1`);
-    if (tr.truncated) throw new Error('de repo is te groot voor pull; clone hem opnieuw in een nieuwe map');
-    const remote = {};
-    for (const t of tr.tree) if (t.type === 'blob' && t.mode !== '120000' && validPath(t.path)) remote[t.path] = { sha: t.sha, mode: t.mode };
-    const ch = await changes(c, repo), mod = new Set(ch.modified), add = new Set(ch.added), del = new Set(ch.deleted);
-    const same = async p => blobSha(await fs.readFile(rp(c, absPath(repo, p)))); // lokale inhoud
-    const write = [], remove = [], conflicts = [], adopt = [];
-    for (const [p, r] of Object.entries(remote)) {
-      if (s.files[p]?.[0] === r.sha) continue; // op GitHub niet veranderd
-      if (mod.has(p) || add.has(p)) { if (await same(p) === r.sha) adopt.push(p); else conflicts.push(p); }
-      else if (del.has(p)) conflicts.push(p);
-      else write.push(p);
-    }
-    for (const p of Object.keys(s.files)) if (!remote[p]) { if (mod.has(p)) conflicts.push(p); else if (del.has(p)) adopt.push(p); else remove.push(p); }
-    if (conflicts.length && !force) throw new Error(`pull afgebroken: je hebt ${conflicts.length === 1 ? 'dit bestand' : 'deze bestanden'} ook zelf gewijzigd:\n  ${conflicts.join('\n  ')}\nZet je wijzigingen opzij (git restore), of typ git pull --force om de versie van GitHub te laten winnen.`);
-    for (const p of conflicts) (remote[p] ? write : remove).push(p);
-    if (write.length + remove.length > 300) throw new Error('te veel wijzigingen (meer dan 300) voor één pull; clone de repo opnieuw in een nieuwe map');
-    const touched = new Set();
-    try {
-      await pool(write, 4, async p => {
-        const buf = Buffer.from((await gh(c, 'GET', `/repos/${s.repo}/git/blobs/${remote[p].sha}`)).content, 'base64'), f = rp(c, absPath(repo, p));
-        await fs.mkdir(path.dirname(f), { recursive: true }); await fs.writeFile(f, buf);
-        s.files[p] = [remote[p].sha, buf.length, Math.round((await fs.stat(f)).mtimeMs), remote[p].mode]; touched.add(p);
-      });
-      for (const p of adopt) { if (remote[p]) { const st = await fs.stat(rp(c, absPath(repo, p))); s.files[p] = [remote[p].sha, st.size, Math.round(st.mtimeMs), remote[p].mode]; } else delete s.files[p]; }
-      for (const p of remove) {
-        await fs.rm(rp(c, absPath(repo, p)), { force: true }); delete s.files[p]; touched.add(p);
-        for (let d = path.posix.dirname(absPath(repo, p)); d !== repo.root && d !== '/'; d = path.posix.dirname(d)) { try { await fs.rmdir(rp(c, d)); } catch { break; } } // lege mappen opruimen
-      }
-      s.commit = head; s.tree = cm.tree.sha;
-    } finally { await saveState(c, repo); c.changed = true; for (const p of touched) c.touched.push(absPath(repo, p).slice(1)); }
-    s.staged = (s.staged || []).filter(p => !touched.has(p));
-    return { out: `Bijgewerkt naar ${short(head)}: ${write.length} gewijzigd of nieuw, ${remove.length} verwijderd` };
-  },
-
-  async log(c, args) {
-    const repo = await findRepo(c), s = repo.state, { n } = lineOpts(args);
-    const list = await gh(c, 'GET', `/repos/${s.repo}/commits?sha=${encodeURIComponent(s.branch)}&per_page=${Math.min(n, 50)}`);
-    return { out: list.map(x => `${col(c, CYAN, short(x.sha))}  ${(x.commit.author?.date || '').slice(0, 10)}  ${(x.commit.author?.name || '?').padEnd(14).slice(0, 14)}  ${x.commit.message.split('\n')[0]}`).join('\n') };
-  },
-
-  async branch(c) {
-    const repo = await findRepo(c), s = repo.state;
-    const list = await gh(c, 'GET', `/repos/${s.repo}/branches?per_page=100`);
-    const names = new Set(list.map(b => b.name)); names.add(s.branch);
-    return { out: [...names].sort().map(b => (b === s.branch ? col(c, GREEN, '* ' + b) : '  ' + b)).join('\n') };
-  },
-
-  async checkout(c, args) {
-    const make = args[0] === '-b' || args[0] === '-c'; // git checkout -b / git switch -c
-    if (!make) throw new Error('alleen een nieuwe branch maken kan: git checkout -b naam (wisselen naar een bestaande branch: clone met -b)');
-    const repo = await findRepo(c), s = repo.state, name = checkBranch(args[1] || '');
-    if (!gitTokens.get(c.req.user)) throw new Error('je moet ingelogd zijn om een branch te maken (typ git login)');
-    await gh(c, 'POST', `/repos/${s.repo}/git/refs`, { ref: `refs/heads/${name}`, sha: s.commit });
-    s.branch = name; await saveState(c, repo);
-    return { out: `Nieuwe branch '${name}' gemaakt op GitHub; je werkt nu op die branch.` };
-  },
-
-  async remote(c) { const { state: s } = await findRepo(c); return { out: `origin  https://github.com/${s.repo} (fetch/push)` }; },
-  async logout(c) { gitTokens.delete(c.req.user); return { out: 'Uitgelogd bij GitHub (het token is uit het geheugen van de server gewist).' }; },
-  async login() { throw new Error('typ git login zonder extra tekst; je token wordt dan niet getoond'); },
-};
-GIT.switch = (c, a) => GIT.checkout(c, a);
-
-const GIT_HELP = `git (via de GitHub API, zonder git-programma):
-  git login                    inloggen met een GitHub-token (blijft verborgen)
-  git clone eigenaar/repo [map] [-b branch]   repo binnenhalen
-  git status                   wat is er gewijzigd?
-  git diff [pad]               regels vergelijken met GitHub
-  git add <pad> | .            kies wat mee moet (zonder git add gaat alles mee)
-  git commit -m "tekst"        committen én pushen in één stap
-  git pull [--force]           nieuwste versie ophalen (--force: GitHub wint bij conflicten)
-  git restore <pad>            lokale wijzigingen ongedaan maken
-  git log [-n 10]   git branch   git checkout -b naam   git remote   git logout`;
-
-TERM.git = async c => {
-  const [sub, ...args] = c.args;
-  if (!sub || sub === 'help' || sub === '--help') return { out: GIT_HELP };
-  if (!Object.hasOwn(GIT, sub)) return void c.err.push(`git: '${sub}' is geen git-opdracht (typ git help)`);
-  try { return await GIT[sub](c, args); }
-  catch (e) { c.err.push('git: ' + (ERR[e.code] || String(e.message).split(c.req.ws).join(''))); }
-};
-
-// Inloggen: het token wordt gecontroleerd en alleen in het geheugen bewaard
-app.post('/api/git/login', wrap(async (req, res) => {
-  const token = String(req.body.token || '').trim();
-  if (!/^[\w-]{20,255}$/.test(token)) throw new Error('dat ziet er niet uit als een GitHub-token');
-  const prev = gitTokens.get(req.user);
-  gitTokens.set(req.user, { token });
-  try { const me = await gh({ req }, 'GET', '/user'); gitTokens.set(req.user, { token, login: me.login }); res.json({ login: me.login }); }
-  catch (e) { prev ? gitTokens.set(req.user, prev) : gitTokens.delete(req.user); throw e; }
-}));
 app.post('/api/auth/register', authJson, wrap(async (req, res) => {
   const { name, pw } = creds(req);
   if (!NAME_RE.test(name)) throw new Error('Gebruikersnaam: 3-20 tekens, alleen letters, cijfers, - en _');
@@ -861,6 +490,377 @@ async function expand(c, a) {
   return names.length ? names.map(n => prefix + n) : [a.t];
 }
 
+// ---------- Git via de GitHub API (geen git-programma nodig) ----------
+const zlib = require('zlib');
+const GH = process.env.GITHUB_API || 'https://api.github.com';
+const gitTokens = new Map(); // gebruikersnaam -> { token, login }: alleen in het geheugen, nooit op schijf
+const MAX_FILE = 25 * 1024 * 1024, MAX_FILES = 5000;
+const sha1 = (...parts) => { const h = crypto.createHash('sha1'); parts.forEach(p => h.update(p)); return h.digest('hex'); };
+const blobSha = buf => sha1(`blob ${buf.length}\0`, buf);
+const short = s => String(s).slice(0, 7);
+const GREEN = s => `\x1b[32m${s}\x1b[0m`, RED = s => `\x1b[31m${s}\x1b[0m`, CYAN = s => `\x1b[36m${s}\x1b[0m`;
+const col = (c, f, s) => (c.piped ? s : f(s)); // in een pipe geen kleurcodes
+const refPath = b => b.split('/').map(encodeURIComponent).join('/');
+const checkBranch = b => { if (!/^\w[\w./-]{0,99}$/.test(b) || b.includes('..') || b.endsWith('/') || b.endsWith('.lock')) throw new Error(`ongeldige branchnaam '${b}'`); return b; };
+const validPath = p => { try { checkName(p); return true; } catch { return false; } };
+
+// Eén aanroep naar de GitHub API; het token komt uit het geheugen van de server
+async function gh(c, method, url, body, raw) {
+  const tok = gitTokens.get(c.req.user)?.token;
+  let res;
+  try {
+    res = await fetch(url.startsWith('http') ? url : GH + url, {
+      method, redirect: 'follow', signal: AbortSignal.timeout(60000),
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'web-code-editor', 'X-GitHub-Api-Version': '2022-11-28',
+        ...(tok ? { Authorization: `Bearer ${tok}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined });
+  } catch (e) { throw new Error(e.name === 'TimeoutError' ? 'GitHub reageert niet (time-out)' : 'kan GitHub niet bereiken'); }
+  if (res.ok) return raw ? res : res.status === 204 ? {} : res.json();
+  let msg = ''; try { msg = (await res.json()).message || ''; } catch {}
+  if (res.status === 401) throw new Error('GitHub-token ongeldig of verlopen (typ git login)');
+  if (res.status === 403 && /rate limit/i.test(msg)) throw new Error('GitHub-limiet bereikt; probeer het later nog eens (met git login is de limiet veel hoger)');
+  if (res.status === 403) throw new Error(`geen toegang: ${msg || 'controleer de rechten van je token (Contents: Read and write)'}`);
+  if (res.status === 404) throw new Error(tok ? 'niet gevonden (bestaat de repo of branch, en heeft je token toegang?)' : 'niet gevonden (is het een privé repo? typ dan git login)');
+  throw Object.assign(new Error(`GitHub: ${msg || res.status}`), { status: res.status });
+}
+async function pool(items, n, fn) {
+  let i = 0, stop = false;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (!stop && i < items.length) { const k = i++; try { await fn(items[k], k); } catch (e) { stop = true; throw e; } }
+  }));
+}
+async function readCapped(res, max) {
+  const chunks = []; let n = 0;
+  for await (const ch of res.body) { n += ch.length; if (n > max) throw new Error('de repo is te groot voor deze editor (max 30 MB)'); chunks.push(ch); }
+  return Buffer.concat(chunks);
+}
+
+// Minimale tar-lezer (GitHub levert repo's als .tar.gz)
+function* untar(buf) {
+  let off = 0, pax = {}, longName = null;
+  const text = (h, s, l) => { const x = h.subarray(s, s + l), z = x.indexOf(0); return x.subarray(0, z < 0 ? l : z).toString('utf8'); };
+  const records = d => { const o = {}; let i = 0; while (i < d.length) { const sp = d.indexOf(32, i); if (sp < 0) break; const len = parseInt(d.subarray(i, sp).toString(), 10); if (!len) break; const rec = d.subarray(sp + 1, i + len - 1).toString('utf8'), eq = rec.indexOf('='); if (eq > 0) o[rec.slice(0, eq)] = rec.slice(eq + 1); i += len; } return o; };
+  while (off + 512 <= buf.length) {
+    const h = buf.subarray(off, off + 512);
+    if (h.every(b => b === 0)) break;
+    const size = parseInt(text(h, 124, 12).trim() || '0', 8) || 0, type = String.fromCharCode(h[156] || 48);
+    let name = text(h, 0, 100);
+    if (text(h, 257, 5) === 'ustar' && h[263] === 48) { const prefix = text(h, 345, 155); if (prefix) name = prefix + '/' + name; }
+    off += 512;
+    const data = buf.subarray(off, off + size); off += Math.ceil(size / 512) * 512;
+    if (type === 'x') pax = records(data);
+    else if (type === 'g') { /* globale kop met o.a. de commit-sha: niet nodig */ }
+    else if (type === 'L') longName = data.toString('utf8').replace(/\0+$/, '');
+    else { if (type === '0') yield { name: pax.path || longName || name, data, mode: parseInt(text(h, 100, 8).trim() || '0', 8) || 0 }; pax = {}; longName = null; }
+  }
+}
+
+function parseRepo(s) {
+  const m = /^(?:https?:\/\/github\.com\/)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(String(s || '').trim());
+  if (!m || /^\.+$/.test(m[1]) || /^\.+$/.test(m[2])) throw new Error('gebruik: git clone eigenaar/repo  (of een https://github.com/eigenaar/repo-link)');
+  return `${m[1]}/${m[2]}`;
+}
+
+// Een git-map herken je aan .git/state.json (verborgen voor verkenner, ls en zip)
+async function findRepo(c) {
+  let v = c.cwd;
+  for (;;) {
+    try { return { root: v, state: JSON.parse(await fs.readFile(rp(c, path.posix.join(v, '.git/state.json')), 'utf8')) }; } catch {}
+    if (v === '/') throw new Error('dit is geen git-map (ga naar een gekloonde map, of typ git clone eigenaar/repo)');
+    v = path.posix.dirname(v);
+  }
+}
+const saveState = (c, repo) => fs.writeFile(rp(c, path.posix.join(repo.root, '.git/state.json')), JSON.stringify(repo.state));
+const absPath = (repo, p) => path.posix.join(repo.root, p);
+
+// Vergelijk je bestanden met de laatste stand van GitHub: state.files[pad] = [blob-sha, grootte, mtime, modus]
+async function changes(c, repo) {
+  const local = new Map(); let big = 0;
+  const walk = async (dirV, rel) => {
+    for (const e of await fs.readdir(rp(c, dirV), { withFileTypes: true })) {
+      if (HIDDEN.has(e.name)) continue;
+      const r = rel ? rel + '/' + e.name : e.name, v = path.posix.join(dirV, e.name);
+      if (e.isDirectory()) await walk(v, r);
+      else if (e.isFile()) {
+        if (local.size >= MAX_FILES) throw new Error(`te veel bestanden (max ${MAX_FILES})`);
+        const st = await fs.stat(rp(c, v));
+        if (st.size > MAX_FILE) big++; else local.set(r, { size: st.size, mtime: Math.round(st.mtimeMs) });
+      }
+    }
+  };
+  await walk(repo.root, '');
+  const base = repo.state.files, added = [], modified = [], deleted = [];
+  for (const [p, l] of local) {
+    const b = base[p];
+    if (!b) added.push(p);
+    else if (b[1] !== l.size || b[2] !== l.mtime) { // pas de inhoud bekijken als grootte of tijd veranderd is
+      if (blobSha(await fs.readFile(rp(c, absPath(repo, p)))) !== b[0]) modified.push(p);
+    }
+  }
+  for (const p of Object.keys(base)) if (!local.has(p)) deleted.push(p);
+  return { added: added.sort(), modified: modified.sort(), deleted: deleted.sort(), local, big };
+}
+const flat = ch => [...ch.added.map(p => ['A', p]), ...ch.modified.map(p => ['M', p]), ...ch.deleted.map(p => ['D', p])];
+
+// Regel-voor-regel verschil (alleen het midden wordt echt vergeleken)
+function diffLines(a, b) {
+  let s = 0; while (s < a.length && s < b.length && a[s] === b[s]) s++;
+  let ea = a.length, eb = b.length; while (ea > s && eb > s && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
+  const x = a.slice(s, ea), y = b.slice(s, eb);
+  if (x.length > 3000 || y.length > 3000) throw new Error('te veel verschillen voor een diff');
+  const L = Array.from({ length: x.length + 1 }, () => new Uint16Array(y.length + 1));
+  for (let i = x.length - 1; i >= 0; i--) for (let j = y.length - 1; j >= 0; j--) L[i][j] = x[i] === y[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const ops = a.slice(0, s).map(t => [' ', t]); let i = 0, j = 0;
+  while (i < x.length && j < y.length) { if (x[i] === y[j]) { ops.push([' ', x[i]]); i++; j++; } else if (L[i + 1][j] >= L[i][j + 1]) ops.push(['-', x[i++]]); else ops.push(['+', y[j++]]); }
+  while (i < x.length) ops.push(['-', x[i++]]);
+  while (j < y.length) ops.push(['+', y[j++]]);
+  for (const t of a.slice(ea)) ops.push([' ', t]);
+  return ops;
+}
+function hunkText(c, ops, ctx = 3) {
+  const show = new Uint8Array(ops.length);
+  ops.forEach((o, k) => { if (o[0] !== ' ') for (let d = -ctx; d <= ctx; d++) if (ops[k + d]) show[k + d] = 1; });
+  const out = []; let la = 1, lb = 1, k = 0;
+  while (k < ops.length) {
+    if (!show[k]) { if (ops[k][0] !== '+') la++; if (ops[k][0] !== '-') lb++; k++; continue; }
+    const sa = la, sb = lb; let na = 0, nb = 0; const body = [];
+    for (; k < ops.length && show[k]; k++) {
+      const [t, s] = ops[k];
+      if (t !== '+') { na++; la++; } if (t !== '-') { nb++; lb++; }
+      body.push(t === '-' ? col(c, RED, '-' + s) : t === '+' ? col(c, GREEN, '+' + s) : ' ' + s);
+    }
+    out.push(col(c, CYAN, `@@ -${sa},${na} +${sb},${nb} @@`), ...body);
+  }
+  return out;
+}
+
+const GIT = {
+  async clone(c, args) {
+    let branch = null; const pos = [];
+    for (let i = 0; i < args.length; i++) { if (args[i] === '-b') branch = args[++i]; else pos.push(args[i]); }
+    const repoName = parseRepo(pos[0]), dest = pos[1] || repoName.split('/')[1], dv = vpath(c.cwd, dest);
+    notRoot(dv); checkName(dv);
+    const st = await fs.stat(rp(c, dv)).catch(() => null);
+    if (st && (!st.isDirectory() || (await fs.readdir(rp(c, dv))).length)) throw new Error(`'${dest}' bestaat al en is niet leeg`);
+    if (!branch) branch = (await gh(c, 'GET', `/repos/${repoName}`)).default_branch;
+    checkBranch(branch);
+    const cm = await gh(c, 'GET', `/repos/${repoName}/commits/${refPath(branch)}`);
+    const gz = await readCapped(await gh(c, 'GET', `/repos/${repoName}/tarball/${cm.sha}`, null, true), 30 * 1024 * 1024);
+    let tar;
+    try { tar = zlib.gunzipSync(gz, { maxOutputLength: 150 * 1024 * 1024 }); } catch { throw new Error('kan het gedownloade archief niet uitpakken (de repo is te groot?)'); }
+    const files = {}; let n = 0, skipped = 0;
+    await fs.mkdir(rp(c, dv), { recursive: true });
+    for (const e of untar(tar)) {
+      const rel = e.name.split('/').slice(1).join('/'); // eerste map in het archief weglaten
+      if (!rel) continue;
+      if (!validPath(rel) || e.data.length > MAX_FILE) { skipped++; continue; }
+      if (++n > MAX_FILES) throw new Error(`de repo heeft te veel bestanden (max ${MAX_FILES})`);
+      const f = rp(c, absPath({ root: dv }, rel));
+      await fs.mkdir(path.dirname(f), { recursive: true });
+      await fs.writeFile(f, e.data);
+      files[rel] = [blobSha(e.data), e.data.length, Math.round((await fs.stat(f)).mtimeMs), e.mode & 0o111 ? '100755' : '100644'];
+    }
+    const repo = { root: dv, state: { repo: repoName, branch, commit: cm.sha, tree: cm.commit.tree.sha, files, staged: [] } };
+    await fs.mkdir(rp(c, path.posix.join(dv, '.git')), { recursive: true });
+    await saveState(c, repo);
+    c.changed = true;
+    return { out: `Gekloond: ${repoName} (branch ${branch}, commit ${short(cm.sha)}) naar ${dv}\n${n} bestanden${skipped ? `, ${skipped} overgeslagen (te groot of ongeldige naam)` : ''}` };
+  },
+
+  async status(c) {
+    const repo = await findRepo(c), s = repo.state, ch = await changes(c, repo), all = flat(ch);
+    const lab = { A: ['nieuw:', GREEN], M: ['gewijzigd:', BLUE], D: ['verwijderd:', RED] };
+    const show = list => list.map(([k, p]) => `  ${col(c, lab[k][1], lab[k][0].padEnd(11))} ${p}`);
+    const staged = all.filter(([, p]) => s.staged?.includes(p)), rest = all.filter(([, p]) => !s.staged?.includes(p));
+    const out = [`Branch ${s.branch} van ${s.repo} (laatste commit ${short(s.commit)})`];
+    if (!all.length) out.push('Geen wijzigingen: alles is gelijk aan GitHub.');
+    else if (staged.length) { out.push('Klaargezet voor de commit (git add):', ...show(staged)); if (rest.length) out.push('Nog niet klaargezet:', ...show(rest)); }
+    else out.push('Wijzigingen (git commit neemt alles mee):', ...show(rest));
+    if (ch.big) out.push(`(${ch.big} bestand${ch.big === 1 ? '' : 'en'} groter dan 25 MB wordt genegeerd)`);
+    return { out: out.join('\n') };
+  },
+
+  async add(c, args) {
+    const repo = await findRepo(c), s = repo.state, all = flat(await changes(c, repo)).map(([, p]) => p), set = new Set(s.staged || []);
+    if (!args.length) throw new Error('geef op wat je wilt klaarzetten (git add bestand, of git add .)');
+    for (const a of args) {
+      const rel = a === '-A' ? '' : path.posix.relative(repo.root, vpath(c.cwd, a)), hit = all.filter(p => !rel || p === rel || p.startsWith(rel + '/'));
+      if (!hit.length) throw new Error(`geen wijzigingen gevonden voor '${a}'`);
+      hit.forEach(p => set.add(p));
+    }
+    s.staged = [...set]; await saveState(c, repo);
+    return { out: `${set.size} bestand${set.size === 1 ? '' : 'en'} klaargezet voor de commit` };
+  },
+
+  async reset(c) { const repo = await findRepo(c); repo.state.staged = []; await saveState(c, repo); return { out: 'Niets meer klaargezet.' }; },
+
+  async diff(c, args) {
+    const repo = await findRepo(c), s = repo.state, ch = await changes(c, repo);
+    const want = args.map(a => path.posix.relative(repo.root, vpath(c.cwd, a)));
+    const all = flat(ch).filter(([, p]) => !want.length || want.some(w => !w || p === w || p.startsWith(w + '/')));
+    if (!all.length) return { out: 'Geen verschillen.' };
+    if (all.length > 20) throw new Error(`${all.length} gewijzigde bestanden: geef een pad op (git diff pad)`);
+    const out = [];
+    for (const [k, p] of all) {
+      if (k === 'A') { out.push(col(c, GREEN, `nieuw bestand: ${p}`)); continue; }
+      if (k === 'D') { out.push(col(c, RED, `verwijderd: ${p}`)); continue; }
+      const blob = await gh(c, 'GET', `/repos/${s.repo}/git/blobs/${s.files[p][0]}`);
+      const oldB = Buffer.from(blob.content, 'base64'), newB = await fs.readFile(rp(c, absPath(repo, p)));
+      out.push(col(c, BLUE, `gewijzigd: ${p}`));
+      if (oldB.includes(0) || newB.includes(0)) { out.push('  (binair bestand)'); continue; }
+      out.push(...hunkText(c, diffLines(linesOf(oldB.toString('utf8')), linesOf(newB.toString('utf8')))));
+    }
+    return { out: out.join('\n') };
+  },
+
+  async restore(c, args) {
+    const repo = await findRepo(c), s = repo.state, ch = await changes(c, repo);
+    if (!args.length) throw new Error('geef op wat je wilt herstellen (git restore bestand)');
+    const want = args.map(a => path.posix.relative(repo.root, vpath(c.cwd, a)));
+    const todo = [...ch.modified, ...ch.deleted].filter(p => want.some(w => !w || p === w || p.startsWith(w + '/')));
+    if (!todo.length) throw new Error('geen wijzigingen om te herstellen (nieuwe bestanden verwijder je met rm)');
+    await pool(todo, 4, async p => {
+      const buf = Buffer.from((await gh(c, 'GET', `/repos/${s.repo}/git/blobs/${s.files[p][0]}`)).content, 'base64'), f = rp(c, absPath(repo, p));
+      await fs.mkdir(path.dirname(f), { recursive: true }); await fs.writeFile(f, buf);
+      s.files[p][2] = Math.round((await fs.stat(f)).mtimeMs); c.touched.push(absPath(repo, p).slice(1));
+    });
+    await saveState(c, repo); c.changed = true;
+    return { out: `${todo.length} bestand${todo.length === 1 ? '' : 'en'} hersteld naar de versie van GitHub` };
+  },
+
+  async commit(c, args) {
+    const repo = await findRepo(c), s = repo.state;
+    let msg = null; for (let i = 0; i < args.length; i++) if (args[i] === '-m' || args[i] === '-am') msg = args[++i];
+    if (!msg || !msg.trim()) throw new Error('commitbericht ontbreekt: git commit -m "tekst"');
+    if (!gitTokens.get(c.req.user)) throw new Error('je moet ingelogd zijn om te kunnen pushen (typ git login)');
+    const ch = await changes(c, repo);
+    let all = flat(ch);
+    if (s.staged?.length) all = all.filter(([, p]) => s.staged.includes(p));
+    if (!all.length) throw new Error('niets te committen');
+    if (all.length > 200) throw new Error(`te veel bestanden voor één commit (${all.length}, max 200): zet er een deel klaar met git add`);
+    const head = (await gh(c, 'GET', `/repos/${s.repo}/git/ref/heads/${refPath(s.branch)}`)).object.sha;
+    if (head !== s.commit) throw new Error('er staan nieuwere wijzigingen op GitHub: typ eerst git pull');
+    const entries = [], fresh = {};
+    await pool(all.filter(([k]) => k !== 'D'), 3, async ([k, p]) => {
+      const buf = await fs.readFile(rp(c, absPath(repo, p)));
+      const r = await gh(c, 'POST', `/repos/${s.repo}/git/blobs`, { content: buf.toString('base64'), encoding: 'base64' });
+      const mode = s.files[p]?.[3] || '100644';
+      entries.push({ path: p, mode, type: 'blob', sha: r.sha });
+      fresh[p] = [r.sha, buf.length, ch.local.get(p).mtime, mode];
+    });
+    for (const [k, p] of all) if (k === 'D') entries.push({ path: p, mode: s.files[p][3] || '100644', type: 'blob', sha: null });
+    const tree = await gh(c, 'POST', `/repos/${s.repo}/git/trees`, { base_tree: s.tree, tree: entries });
+    const commit = await gh(c, 'POST', `/repos/${s.repo}/git/commits`, { message: msg, tree: tree.sha, parents: [s.commit] });
+    try { await gh(c, 'PATCH', `/repos/${s.repo}/git/refs/heads/${refPath(s.branch)}`, { sha: commit.sha, force: false }); }
+    catch (e) { if (e.status === 422 || e.status === 409) throw new Error('GitHub weigerde de push (er zijn nieuwere wijzigingen): typ git pull'); throw e; }
+    const done = new Set(all.map(([, p]) => p));
+    for (const [k, p] of all) { if (k === 'D') delete s.files[p]; else s.files[p] = fresh[p]; }
+    s.commit = commit.sha; s.tree = tree.sha; s.staged = (s.staged || []).filter(p => !done.has(p));
+    await saveState(c, repo);
+    const n = k => all.filter(x => x[0] === k).length;
+    return { out: `[${s.branch} ${short(commit.sha)}] ${msg.split('\n')[0]}\n${n('M')} gewijzigd, ${n('A')} nieuw, ${n('D')} verwijderd: gepusht naar ${s.repo}\nhttps://github.com/${s.repo}/commit/${commit.sha}` };
+  },
+
+  async push() { return { out: 'Niets te pushen: git commit pusht meteen naar GitHub.' }; },
+
+  async pull(c, args) {
+    const force = args.includes('--force') || args.includes('-f');
+    const repo = await findRepo(c), s = repo.state;
+    const head = (await gh(c, 'GET', `/repos/${s.repo}/git/ref/heads/${refPath(s.branch)}`)).object.sha;
+    if (head === s.commit) return { out: 'Al up-to-date.' };
+    const cm = await gh(c, 'GET', `/repos/${s.repo}/git/commits/${head}`);
+    const tr = await gh(c, 'GET', `/repos/${s.repo}/git/trees/${cm.tree.sha}?recursive=1`);
+    if (tr.truncated) throw new Error('de repo is te groot voor pull; clone hem opnieuw in een nieuwe map');
+    const remote = {};
+    for (const t of tr.tree) if (t.type === 'blob' && t.mode !== '120000' && validPath(t.path)) remote[t.path] = { sha: t.sha, mode: t.mode };
+    const ch = await changes(c, repo), mod = new Set(ch.modified), add = new Set(ch.added), del = new Set(ch.deleted);
+    const same = async p => blobSha(await fs.readFile(rp(c, absPath(repo, p)))); // lokale inhoud
+    const write = [], remove = [], conflicts = [], adopt = [];
+    for (const [p, r] of Object.entries(remote)) {
+      if (s.files[p]?.[0] === r.sha) continue; // op GitHub niet veranderd
+      if (mod.has(p) || add.has(p)) { if (await same(p) === r.sha) adopt.push(p); else conflicts.push(p); }
+      else if (del.has(p)) conflicts.push(p);
+      else write.push(p);
+    }
+    for (const p of Object.keys(s.files)) if (!remote[p]) { if (mod.has(p)) conflicts.push(p); else if (del.has(p)) adopt.push(p); else remove.push(p); }
+    if (conflicts.length && !force) throw new Error(`pull afgebroken: je hebt ${conflicts.length === 1 ? 'dit bestand' : 'deze bestanden'} ook zelf gewijzigd:\n  ${conflicts.join('\n  ')}\nZet je wijzigingen opzij (git restore), of typ git pull --force om de versie van GitHub te laten winnen.`);
+    for (const p of conflicts) (remote[p] ? write : remove).push(p);
+    if (write.length + remove.length > 300) throw new Error('te veel wijzigingen (meer dan 300) voor één pull; clone de repo opnieuw in een nieuwe map');
+    const touched = new Set();
+    try {
+      await pool(write, 4, async p => {
+        const buf = Buffer.from((await gh(c, 'GET', `/repos/${s.repo}/git/blobs/${remote[p].sha}`)).content, 'base64'), f = rp(c, absPath(repo, p));
+        await fs.mkdir(path.dirname(f), { recursive: true }); await fs.writeFile(f, buf);
+        s.files[p] = [remote[p].sha, buf.length, Math.round((await fs.stat(f)).mtimeMs), remote[p].mode]; touched.add(p);
+      });
+      for (const p of adopt) { if (remote[p]) { const st = await fs.stat(rp(c, absPath(repo, p))); s.files[p] = [remote[p].sha, st.size, Math.round(st.mtimeMs), remote[p].mode]; } else delete s.files[p]; }
+      for (const p of remove) {
+        await fs.rm(rp(c, absPath(repo, p)), { force: true }); delete s.files[p]; touched.add(p);
+        for (let d = path.posix.dirname(absPath(repo, p)); d !== repo.root && d !== '/'; d = path.posix.dirname(d)) { try { await fs.rmdir(rp(c, d)); } catch { break; } } // lege mappen opruimen
+      }
+      s.commit = head; s.tree = cm.tree.sha;
+    } finally { await saveState(c, repo); c.changed = true; for (const p of touched) c.touched.push(absPath(repo, p).slice(1)); }
+    s.staged = (s.staged || []).filter(p => !touched.has(p));
+    return { out: `Bijgewerkt naar ${short(head)}: ${write.length} gewijzigd of nieuw, ${remove.length} verwijderd` };
+  },
+
+  async log(c, args) {
+    const repo = await findRepo(c), s = repo.state, { n } = lineOpts(args);
+    const list = await gh(c, 'GET', `/repos/${s.repo}/commits?sha=${encodeURIComponent(s.branch)}&per_page=${Math.min(n, 50)}`);
+    return { out: list.map(x => `${col(c, CYAN, short(x.sha))}  ${(x.commit.author?.date || '').slice(0, 10)}  ${(x.commit.author?.name || '?').padEnd(14).slice(0, 14)}  ${x.commit.message.split('\n')[0]}`).join('\n') };
+  },
+
+  async branch(c) {
+    const repo = await findRepo(c), s = repo.state;
+    const list = await gh(c, 'GET', `/repos/${s.repo}/branches?per_page=100`);
+    const names = new Set(list.map(b => b.name)); names.add(s.branch);
+    return { out: [...names].sort().map(b => (b === s.branch ? col(c, GREEN, '* ' + b) : '  ' + b)).join('\n') };
+  },
+
+  async checkout(c, args) {
+    const make = args[0] === '-b' || args[0] === '-c'; // git checkout -b / git switch -c
+    if (!make) throw new Error('alleen een nieuwe branch maken kan: git checkout -b naam (wisselen naar een bestaande branch: clone met -b)');
+    const repo = await findRepo(c), s = repo.state, name = checkBranch(args[1] || '');
+    if (!gitTokens.get(c.req.user)) throw new Error('je moet ingelogd zijn om een branch te maken (typ git login)');
+    await gh(c, 'POST', `/repos/${s.repo}/git/refs`, { ref: `refs/heads/${name}`, sha: s.commit });
+    s.branch = name; await saveState(c, repo);
+    return { out: `Nieuwe branch '${name}' gemaakt op GitHub; je werkt nu op die branch.` };
+  },
+
+  async remote(c) { const { state: s } = await findRepo(c); return { out: `origin  https://github.com/${s.repo} (fetch/push)` }; },
+  async logout(c) { gitTokens.delete(c.req.user); return { out: 'Uitgelogd bij GitHub (het token is uit het geheugen van de server gewist).' }; },
+  async login() { throw new Error('typ git login zonder extra tekst; je token wordt dan niet getoond'); },
+};
+GIT.switch = (c, a) => GIT.checkout(c, a);
+
+const GIT_HELP = `git (via de GitHub API, zonder git-programma):
+  git login                    inloggen met een GitHub-token (blijft verborgen)
+  git clone eigenaar/repo [map] [-b branch]   repo binnenhalen
+  git status                   wat is er gewijzigd?
+  git diff [pad]               regels vergelijken met GitHub
+  git add <pad> | .            kies wat mee moet (zonder git add gaat alles mee)
+  git commit -m "tekst"        committen én pushen in één stap
+  git pull [--force]           nieuwste versie ophalen (--force: GitHub wint bij conflicten)
+  git restore <pad>            lokale wijzigingen ongedaan maken
+  git log [-n 10]   git branch   git checkout -b naam   git remote   git logout`;
+
+TERM.git = async c => {
+  const [sub, ...args] = c.args;
+  if (!sub || sub === 'help' || sub === '--help') return { out: GIT_HELP };
+  if (!Object.hasOwn(GIT, sub)) return void c.err.push(`git: '${sub}' is geen git-opdracht (typ git help)`);
+  try { return await GIT[sub](c, args); }
+  catch (e) { c.err.push('git: ' + (ERR[e.code] || String(e.message).split(c.req.ws).join(''))); }
+};
+
+// Inloggen: het token wordt gecontroleerd en alleen in het geheugen bewaard
+app.post('/api/git/login', wrap(async (req, res) => {
+  const token = String(req.body.token || '').trim();
+  if (!/^[\w-]{20,255}$/.test(token)) throw new Error('dat ziet er niet uit als een GitHub-token');
+  const prev = gitTokens.get(req.user);
+  gitTokens.set(req.user, { token });
+  try { const me = await gh({ req }, 'GET', '/user'); gitTokens.set(req.user, { token, login: me.login }); res.json({ login: me.login }); }
+  catch (e) { prev ? gitTokens.set(req.user, prev) : gitTokens.delete(req.user); throw e; }
+}));
 app.post('/api/term', wrap(async (req, res) => {
   const cwd = path.posix.resolve('/', String(req.body.cwd || '/'));
   const argv = (Array.isArray(req.body.argv) ? req.body.argv : []).slice(0, 200).map(a => ({ t: String(a.t), q: !!a.q }));
