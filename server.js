@@ -432,7 +432,7 @@ app.post('/api/auth/login', authJson, wrap(async (req, res) => {
 }));
 
 app.get('/api/auth/me', (req, res) => (req.user ? res.json({ username: req.user }) : res.status(401).json({ error: 'Niet ingelogd' })));
-app.post('/api/auth/logout', (req, res) => { sessions.delete(getCookie(req, 'sid')); res.clearCookie('sid'); res.json({ ok: true }); });
+app.post('/api/auth/logout', (req, res) => { gitTokens.delete(req.user); sessions.delete(getCookie(req, 'sid')); res.clearCookie('sid'); res.json({ ok: true }); });
 
 // ---------- Pagina's ----------
 // Zelfde URL, andere inhoud (geen redirect, dat past beter bij de service worker)
