@@ -638,10 +638,10 @@ const GIT = {
   async clone(c, args) {
     let branch = null; const pos = [];
     for (let i = 0; i < args.length; i++) { if (args[i] === '-b') branch = args[++i]; else pos.push(args[i]); }
-    const repoName = parseRepo(pos[0]), dest = pos[1] || repoName.split('/')[1], dv = vpath(c.cwd, dest);
-    notRoot(dv); checkName(dv);
+    const repoName = parseRepo(pos[0]), dest = pos[1] || '.', dv = vpath(c.cwd, dest);
+    if (pos[1]) { notRoot(dv); checkName(dv); }
     const st = await fs.stat(rp(c, dv)).catch(() => null);
-    if (st && (!st.isDirectory() || (await fs.readdir(rp(c, dv))).length)) throw new Error(`'${dest}' bestaat al en is niet leeg`);
+    if (st && !st.isDirectory()) throw new Error(`'${dest}' bestaat al en is geen map`);
     if (!branch) branch = (await gh(c, 'GET', `/repos/${repoName}`)).default_branch;
     checkBranch(branch);
     const cm = await gh(c, 'GET', `/repos/${repoName}/commits/${refPath(branch)}`);
@@ -664,7 +664,7 @@ const GIT = {
     await fs.mkdir(rp(c, path.posix.join(dv, '.git')), { recursive: true });
     await saveState(c, repo);
     c.changed = true;
-    return { out: `Gekloond: ${repoName} (branch ${branch}, commit ${short(cm.sha)}) naar ${dv}\n${n} bestanden${skipped ? `, ${skipped} overgeslagen (te groot of ongeldige naam)` : ''}` };
+    return { out: `Gekloond: ${repoName} (branch ${branch}, commit ${short(cm.sha)}) naar ${dv === '/' ? 'de workspace-root' : dv}\n${n} bestanden${skipped ? `, ${skipped} overgeslagen (te groot of ongeldige naam)` : ''}` };
   },
 
   async status(c) {
