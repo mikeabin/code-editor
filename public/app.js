@@ -381,6 +381,43 @@ $('#btn-download').onclick = async () => {
   };
 })();
 
+// ---------- HTML: tags automatisch afsluiten ----------
+// <h + Tab/Enter geeft <h1></h1> met de cursor ertussen; zelf <div> typen zet </div> erbij.
+const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+const VOID_MET_ATTR = new Set(['area', 'base', 'col', 'embed', 'img', 'input', 'link', 'meta', 'param', 'source', 'track']); // krijgen meestal attributen
+function setupHtmlTags(ed) {
+  const ins = (line, col, text, cursorCol) => ed.executeEdits('html-tags', [{ range: new monaco.Range(line, col, line, col), text }], [new monaco.Selection(line, cursorCol, line, cursorCol)]);
+  ed.onDidChangeModelContent(e => {
+    const m = ed.getModel();
+    if (!m || m.getLanguageId() !== 'html' || e.changes.length !== 1 || e.isUndoing || e.isRedoing || e.isFlush) return;
+    const ch = e.changes[0], line = ch.range.startLineNumber, col = ch.range.startColumn;
+    // a) een tagnaam gekozen uit de suggesties: <h wordt <h1 (de naam is langer dan wat je typte, en staat direct achter <)
+    const tagName = ch.text.length >= 2 && ch.text.length > ch.rangeLength && /^[A-Za-z][\w-]*$/.test(ch.text) && col > 1 && m.getValueInRange(new monaco.Range(line, col - 1, line, col)) === '<';
+    // b) zelf een > typen aan het eind van een openingstag
+    const typedGt = ch.text === '>' && ch.rangeLength === 0;
+    if (!tagName && !typedGt) return;
+    setTimeout(() => { // wachten tot Monaco de cursor heeft verplaatst
+      const pos = ed.getPosition();
+      if (ed.getModel() !== m || !pos || pos.lineNumber !== line) return;
+      if (tagName) {
+        const end = col + ch.text.length;
+        if (pos.column !== end) return;
+        if (/^\s*(\/|>|[\w:-]+\s*=)/.test(m.getLineContent(line).slice(end - 1))) return; // je past een bestaande tag aan
+        const name = ch.text.toLowerCase();
+        if (VOID_TAGS.has(name)) ins(line, end, VOID_MET_ATTR.has(name) ? ' >' : '>', end + 1);
+        else ins(line, end, `></${ch.text}>`, end + 1);
+      } else {
+        if (pos.column !== col + 1) return;
+        const upTo = m.getValueInRange(new monaco.Range(Math.max(1, line - 15), 1, line, pos.column));
+        const mt = !upTo.endsWith('/>') && /<([A-Za-z][\w:-]*)(?:\s(?:"[^"]*"|'[^']*'|[^<>"'])*)?>$/.exec(upTo);
+        if (!mt || VOID_TAGS.has(mt[1].toLowerCase())) return;
+        if (m.getLineContent(line).slice(pos.column - 1).toLowerCase().startsWith(`</${mt[1].toLowerCase()}`)) return; // is al afgesloten
+        ins(line, pos.column, `</${mt[1]}>`, pos.column);
+      }
+    }, 0);
+  });
+}
+
 // ---------- Monaco starten ----------
 require.config({ paths: { vs: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs' } });
 require(['vs/editor/editor.main'], async () => {
@@ -391,6 +428,7 @@ require(['vs/editor/editor.main'], async () => {
     renderWhitespace: 'selection', smoothScrolling: true, cursorSmoothCaretAnimation: 'on', bracketPairColorization: { enabled: true },
   });
   $('#editor').classList.add('hidden');
+  setupHtmlTags(editor);
   editor.onDidChangeCursorPosition(e => $('#st-pos').textContent = `Rg ${e.position.lineNumber}, Kol ${e.position.column}`);
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => save());
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyP, openPreview);
