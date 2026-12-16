@@ -638,10 +638,15 @@ const GIT = {
   async clone(c, args) {
     let branch = null; const pos = [];
     for (let i = 0; i < args.length; i++) { if (args[i] === '-b') branch = args[++i]; else pos.push(args[i]); }
-    const repoName = parseRepo(pos[0]), dest = pos[1] || repoName.split('/')[1], dv = vpath(c.cwd, dest);
-    notRoot(dv); checkName(dv);
+    const repoName = parseRepo(pos[0]), dest = pos[1] || '.', dv = vpath(c.cwd, dest); // zonder map: in de huidige map
+    if (dv !== '/') checkName(dv);
     const st = await fs.stat(rp(c, dv)).catch(() => null);
-    if (st && (!st.isDirectory() || (await fs.readdir(rp(c, dv))).length)) throw new Error(`'${dest}' bestaat al en is niet leeg`);
+    if (st) {
+      if (!st.isDirectory()) throw new Error(`'${dest}' is een bestand`);
+      if (await fs.access(rp(c, path.posix.join(dv, '.git/state.json'))).then(() => true, () => false)) throw new Error(`in ${dv} staat al een git-repo`);
+      const inhoud = (await fs.readdir(rp(c, dv))).filter(n => !HIDDEN.has(n));
+      if (inhoud.length) throw new Error(`${dv === '/' ? 'je werkmap' : dv} is niet leeg: maak hem eerst leeg (rm -r * en rm -r .naam), of kloon naar een eigen map: git clone ${repoName} mapnaam`);
+    }
     if (!branch) branch = (await gh(c, 'GET', `/repos/${repoName}`)).default_branch;
     checkBranch(branch);
     const cm = await gh(c, 'GET', `/repos/${repoName}/commits/${refPath(branch)}`);
@@ -835,7 +840,7 @@ GIT.switch = (c, a) => GIT.checkout(c, a);
 
 const GIT_HELP = `git (via de GitHub API, zonder git-programma):
   git login                    inloggen met een GitHub-token (blijft verborgen)
-  git clone eigenaar/repo [map] [-b branch]   repo binnenhalen
+  git clone eigenaar/repo [-b branch] [map]   repo in je huidige map (die moet leeg zijn), of in [map]
   git status                   wat is er gewijzigd?
   git diff [pad]               regels vergelijken met GitHub
   git add <pad> | .            kies wat mee moet (zonder git add gaat alles mee)
