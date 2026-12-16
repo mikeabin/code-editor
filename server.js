@@ -691,7 +691,6 @@ const GIT = {
     const st = await fs.stat(rp(c, dv)).catch(() => null);
     if (st) {
       if (!st.isDirectory()) throw new Error(`'${dest}' is een bestand`);
-      if (await fs.access(rp(c, path.posix.join(dv, '.git/state.json'))).then(() => true, () => false)) throw new Error(`in ${dv} staat al een git-repo`);
       const inhoud = (await fs.readdir(rp(c, dv))).filter(n => !HIDDEN.has(n));
       if (inhoud.length) throw new Error(`${dv === '/' ? 'je werkmap' : dv} is niet leeg: maak hem eerst leeg (rm -r * en rm -r .naam), of kloon naar een eigen map: git clone ${repoName} mapnaam`);
     }
@@ -702,6 +701,7 @@ const GIT = {
     let tar;
     try { tar = zlib.gunzipSync(gz, { maxOutputLength: 150 * 1024 * 1024 }); } catch { throw new Error('kan het gedownloade archief niet uitpakken (de repo is te groot?)'); }
     const files = {}; let n = 0, skipped = 0;
+    await fs.rm(rp(c, path.posix.join(dv, '.git')), { recursive: true, force: true }); // een oude git-staat in een lege map telt niet meer mee
     await fs.mkdir(rp(c, dv), { recursive: true });
     for (const e of untar(tar)) {
       const rel = e.name.split('/').slice(1).join('/'); // eerste map in het archief weglaten
@@ -976,6 +976,19 @@ TERM.git = async c => {
   try { return await GIT[sub](c, args); }
   catch (e) { c.err.push('git: ' + (ERR[e.code] || String(e.message).split(c.req.ws).join(''))); }
 };
+
+// Git leegmaken: de verborgen .git-mappen van al je mappen wissen; je bestanden blijven staan
+app.post('/api/git/reset', wrap(async (req, res) => {
+  let count = 0;
+  const walk = async dir => {
+    for (const e of await fs.readdir(dir, { withFileTypes: true })) {
+      if (e.name === '.git') { if (e.isDirectory()) { await fs.rm(path.join(dir, e.name), { recursive: true, force: true }); count++; } }
+      else if (e.isDirectory() && e.name !== 'node_modules') await walk(path.join(dir, e.name));
+    }
+  };
+  await walk(req.ws);
+  res.json({ count });
+}));
 
 // Inloggen: het token wordt gecontroleerd en alleen in het geheugen bewaard
 app.post('/api/git/login', wrap(async (req, res) => {
