@@ -739,3 +739,12 @@ termIn.addEventListener('keydown', e => {
   else if (e.ctrlKey && e.key.toLowerCase() === 'c' && term.busy && term.cancel) { e.preventDefault(); term.cancel(); }
   else if (e.ctrlKey && e.key.toLowerCase() === 'l') { e.preventDefault(); termOut.innerHTML = ''; }
 });
+
+// ---------- Git leegmaken ----------
+$('#btn-git-reset').onclick = async () => {
+  if (!confirm('Git leegmaken?\n\nDe git-gegevens van al je mappen worden gewist: klaargezette wijzigingen en commits die je nog niet hebt gepusht gaan verloren. Je bestanden blijven staan. Daarna kun je een andere repo klonen.')) return;
+  try {
+    const r = await post('/api/git/reset', {});
+    toast(r.count ? `Git leeggemaakt (${r.count} repo${r.count === 1 ? '' : "'s"})` : 'Er stond geen git-repo in je mappen', true);
+  } catch (e) { toast(e.message); }
+};
