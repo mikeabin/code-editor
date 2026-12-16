@@ -609,7 +609,7 @@ async function execCmd({ argv, redirect }, stdin, piped) {
     if (name === 'git') {
       const sub = argv[1]?.t;
       if (sub === 'login') return await gitLogin(argv.length > 2);
-      if (['clone', 'pull', 'commit', 'diff', 'log', 'branch', 'checkout', 'switch', 'restore'].includes(sub)) termPrint('(bezig met GitHub…)', 't-muted');
+      if (['clone', 'pull', 'push', 'diff', 'log', 'branch', 'restore'].includes(sub)) termPrint('(bezig met GitHub…)', 't-muted');
     }
     if (name === 'clear') { termOut.innerHTML = ''; return { out: '', ok: true }; }
     if (name === 'exit') { toggleTerm(false); return { out: '', ok: true }; }
