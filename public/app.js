@@ -39,7 +39,7 @@ function fileIcon(name) {
 
 // ---------- State ----------
 const state = { tree: [], open: new Set(JSON.parse(localStorage.getItem('openFolders') || '[]')),
-  tabs: [], active: null, selected: '', sel: new Set(), anchor: '', visible: [], models: {}, saved: {}, kinds: {}, langs: {} };
+  groups: [], focus: 0, get tabs() { return [...new Set(this.groups.flatMap(g => g.tabs))]; }, get active() { return this.groups[this.focus]?.active ?? null; }, selected: '', sel: new Set(), anchor: '', visible: [], models: {}, saved: {}, kinds: {}, langs: {} };
 let editor, monaco, saveTimer, previewWin = null;
 
 // Taal bepalen via Monaco (kent honderden bestandstypes)
@@ -74,6 +74,7 @@ function renderTree() {
       const row = document.createElement('div');
       row.className = 'row-item' + (state.sel.has(n.path) ? ' selected' : '') + (n.path === state.active ? ' active' : '');
       row.style.paddingLeft = 6 + depth * 12 + 'px';
+      if (n.type === 'file') { row.draggable = true; row.ondragstart = e => startDrag(e, dragPaths(n.path), null); }
       const open = state.open.has(n.path);
       row.innerHTML = n.type === 'folder'
         ? `<span class="chev ${open ? 'open' : ''}">▶</span><span class="ico folder">${open ? '📂' : '📁'}</span><span class="name">${esc(n.name)}</span>`
@@ -201,8 +202,13 @@ async function renameItem(n) {
 }
 const deleteItem = n => deletePaths([n.path]);
 
-// ---------- Tabs, editor en viewer ----------
-async function openFile(path) {
+// ---------- Tabs, editor en viewer (met split view) ----------
+// state.groups = de editorhelften (links/rechts); elke groep heeft eigen tabs, editor en viewer.
+const MAX_GROUPS = 2;
+let dnd = null; // wat er nu gesleept wordt: { paths, from: groep (tab) of null (zijbalk) }
+const grp = () => state.groups[state.focus];
+
+async function openFile(path, g = grp()) {
   try {
     if (!state.kinds[path]) {
       const info = await api('/api/file?path=' + encodeURIComponent(path));
@@ -214,12 +220,11 @@ async function openFile(path) {
         model.onDidChangeContent(() => { renderTabs(); if ($('#autosave').checked) { clearTimeout(saveTimer); saveTimer = setTimeout(() => save(path), 600); } });
       }
     }
-    if (!state.tabs.includes(path)) state.tabs.push(path);
-    activate(path);
+    activate(path, g);
   } catch (e) { toast(e.message); }
 }
-function showViewer(path, info) {
-  const v = $('#viewer'); v.innerHTML = ''; v.classList.remove('hidden');
+function showViewer(g, path, info) {
+  const v = g.viewerEl; v.innerHTML = ''; v.classList.remove('hidden');
   if (info.kind === 'image') {
     const wrap = document.createElement('div'), img = new Image(), bar = document.createElement('div');
     wrap.className = 'img-wrap'; bar.className = 'img-info';
@@ -235,48 +240,200 @@ function showViewer(path, info) {
     box.append(p, a); v.appendChild(box);
   }
 }
-function activate(path) {
-  state.active = path; state.selected = path; state.sel = new Set([path]);
+function refreshStatus(g) {
+  const p = g.active, info = p && state.kinds[p];
+  $('#st-lang').textContent = !info ? '' : info.kind === 'text' ? state.langs[p] : info.kind === 'image' ? 'Afbeelding' : 'Binair bestand';
+  const pos = info?.kind === 'text' && g.editor.getPosition();
+  $('#st-pos').textContent = pos ? `Rg ${pos.lineNumber}, Kol ${pos.column}` : '';
+}
+function focusGroup(g, quiet) {
+  const i = state.groups.indexOf(g); if (i < 0) return;
+  const changed = state.focus !== i || editor !== g.editor;
+  state.focus = i; editor = g.editor;
+  state.groups.forEach(x => x.el.classList.toggle('focused', x === g));
+  refreshStatus(g);
+  if (changed && !quiet) renderTree();
+}
+function activate(path, g = grp(), grab = true) {
   const info = state.kinds[path];
+  if (!g.tabs.includes(path)) g.tabs.push(path);
+  g.active = path;
   $('#welcome').classList.add('hidden');
   if (info.kind === 'text') {
-    $('#viewer').classList.add('hidden'); $('#editor').classList.remove('hidden');
-    editor.setModel(state.models[path]); editor.layout(); editor.focus();
-    $('#st-lang').textContent = state.langs[path];
-    const p = editor.getPosition(); $('#st-pos').textContent = `Rg ${p.lineNumber}, Kol ${p.column}`;
-  } else {
-    $('#editor').classList.add('hidden'); showViewer(path, info);
-    $('#st-lang').textContent = info.kind === 'image' ? 'Afbeelding' : 'Binair bestand'; $('#st-pos').textContent = '';
-  }
-  $('#crumbs').textContent = path.split('/').join('  ›  ');
+    g.viewerEl.classList.add('hidden'); g.editorEl.classList.remove('hidden');
+    g.editor.setModel(state.models[path]); g.editor.layout();
+  } else { g.editorEl.classList.add('hidden'); showViewer(g, path, info); }
+  g.crumbsEl.textContent = path.split('/').join('  ›  ');
+  if (grab) { state.selected = path; state.sel = new Set([path]); focusGroup(g, true); if (info.kind === 'text') g.editor.focus(); }
+  else if (g === grp()) refreshStatus(g);
   renderTabs(); renderTree();
 }
 const isDirty = p => state.models[p] && state.models[p].getValue() !== state.saved[p];
 function renderTabs() {
-  const el = $('#tabs'); el.innerHTML = '';
-  for (const p of state.tabs) {
-    const t = document.createElement('div');
-    t.className = 'tab' + (p === state.active ? ' active' : '') + (isDirty(p) ? ' dirty' : '');
-    t.innerHTML = `${fileIcon(p)}<span>${esc(p.split('/').pop())}</span><span class="x" title="Sluiten"><svg viewBox="0 0 16 16"><path d="M4.5 4.5l7 7m0-7l-7 7"/></svg><i class="dot"></i></span>`;
-    t.onclick = () => activate(p);
-    t.onauxclick = e => { if (e.button === 1) closeTab(p); };
-    t.querySelector('.x').onclick = e => { e.stopPropagation(); closeTab(p); };
-    el.appendChild(t);
-  }
-}
-function closeTab(p, force) {
-  if (!force && isDirty(p) && !confirm(`${p.split('/').pop()} heeft niet-opgeslagen wijzigingen. Toch sluiten?`)) return;
-  const i = state.tabs.indexOf(p); state.tabs.splice(i, 1);
-  state.models[p]?.dispose(); delete state.models[p]; delete state.saved[p]; delete state.kinds[p]; delete state.langs[p];
-  if (state.active === p) {
-    const next = state.tabs[Math.min(i, state.tabs.length - 1)];
-    if (next) activate(next);
-    else {
-      state.active = null; $('#welcome').classList.remove('hidden'); $('#editor').classList.add('hidden'); $('#viewer').classList.add('hidden');
-      $('#crumbs').textContent = ''; $('#st-lang').textContent = ''; $('#st-pos').textContent = '';
+  for (const g of state.groups) {
+    g.tabsEl.innerHTML = '';
+    for (const p of g.tabs) {
+      const t = document.createElement('div');
+      t.className = 'tab' + (p === g.active ? ' active' : '') + (isDirty(p) ? ' dirty' : '');
+      t.draggable = true;
+      t.innerHTML = `${fileIcon(p)}<span>${esc(p.split('/').pop())}</span><span class="x" title="Sluiten"><svg viewBox="0 0 16 16"><path d="M4.5 4.5l7 7m0-7l-7 7"/></svg><i class="dot"></i></span>`;
+      t.onclick = () => activate(p, g);
+      t.onauxclick = e => { if (e.button === 1) closeTab(p, false, g); };
+      t.querySelector('.x').onclick = e => { e.stopPropagation(); closeTab(p, false, g); };
+      t.ondragstart = e => { startDrag(e, [p], g); setTimeout(() => t.classList.add('dragging')); };
+      g.tabsEl.appendChild(t);
     }
   }
-  renderTabs(); renderTree();
+}
+// Sluit een tab in één groep (g), of overal als g ontbreekt (bij verwijderen of hernoemen van het bestand)
+function closeTab(p, force, g) {
+  const from = g ? [g] : [...state.groups];
+  const elders = state.groups.some(x => !from.includes(x) && x.tabs.includes(p)); // staat het bestand ook elders open? dan gaat er niets verloren
+  if (!force && !elders && isDirty(p) && !confirm(`${p.split('/').pop()} heeft niet-opgeslagen wijzigingen. Toch sluiten?`)) return;
+  for (const x of from) if (x.tabs.includes(p)) removeTab(x, p);
+  if (!state.tabs.includes(p)) { state.models[p]?.dispose(); delete state.models[p]; delete state.saved[p]; delete state.kinds[p]; delete state.langs[p]; }
+  pruneGroups(); renderTabs(); renderTree();
+}
+function removeTab(g, p) {
+  const i = g.tabs.indexOf(p); g.tabs.splice(i, 1);
+  if (g.active !== p) return;
+  const next = g.tabs[Math.min(i, g.tabs.length - 1)];
+  if (next) activate(next, g, false);
+  else { g.active = null; g.editorEl.classList.add('hidden'); g.viewerEl.classList.add('hidden'); g.crumbsEl.textContent = ''; if (g === grp()) refreshStatus(g); }
+}
+function pruneGroups() { // een lege helft verdwijnt (behalve als het de enige is)
+  for (const g of [...state.groups]) if (!g.tabs.length && state.groups.length > 1) removeGroup(g);
+  $('#welcome').classList.toggle('hidden', state.tabs.length > 0);
+}
+function moveTab(p, from, to, index = to.tabs.length) {
+  if (from === to) { // alleen van volgorde veranderen
+    const i = from.tabs.indexOf(p); if (i < 0) return;
+    from.tabs.splice(i, 1); from.tabs.splice(Math.max(0, Math.min(index > i ? index - 1 : index, from.tabs.length)), 0, p);
+    renderTabs(); return;
+  }
+  removeTab(from, p);
+  if (!to.tabs.includes(p)) to.tabs.splice(Math.min(index, to.tabs.length), 0, p);
+  activate(p, to);
+}
+
+// ----- editorhelften -----
+function makeEditor(g) {
+  const ed = monaco.editor.create(g.editorEl, {
+    theme: 'vs-dark', automaticLayout: true, fontSize: 14, minimap: { enabled: true },
+    fontFamily: 'Consolas, "Courier New", monospace', scrollBeyondLastLine: false, tabSize: 2,
+    renderWhitespace: 'selection', smoothScrolling: true, cursorSmoothCaretAnimation: 'on', bracketPairColorization: { enabled: true },
+    dropIntoEditor: { enabled: false }, // slepen doen wij zelf (split view)
+  });
+  setupHtmlTags(ed);
+  ed.onDidChangeCursorPosition(e => { if (grp() === g) $('#st-pos').textContent = `Rg ${e.position.lineNumber}, Kol ${e.position.column}`; });
+  ed.onDidFocusEditorText(() => focusGroup(g));
+  ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => save());
+  ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyP, openPreview);
+  return ed;
+}
+function addGroup(side = 'right') {
+  if (state.groups.length >= MAX_GROUPS) return state.groups[side === 'left' ? 0 : state.groups.length - 1];
+  const el = document.createElement('div'); el.className = 'group';
+  el.innerHTML = '<div class="g-tabs"></div><div class="g-crumbs"></div><div class="g-viewer hidden"></div><div class="g-editor"></div><div class="g-catch"></div>';
+  const g = { el, tabs: [], active: null, tabsEl: el.querySelector('.g-tabs'), crumbsEl: el.querySelector('.g-crumbs'), viewerEl: el.querySelector('.g-viewer'), editorEl: el.querySelector('.g-editor'), catchEl: el.querySelector('.g-catch') };
+  const keep = grp();
+  if (!state.groups.length) { $('#groups').prepend(el); state.groups.push(g); }
+  else if (side === 'left') { state.groups[0].el.before(el); state.groups.unshift(g); }
+  else { state.groups.at(-1).el.after(el); state.groups.push(g); }
+  state.focus = keep ? state.groups.indexOf(keep) : 0;
+  g.editor = makeEditor(g); g.editorEl.classList.add('hidden');
+  el.addEventListener('mousedown', () => { if (grp() !== g) focusGroup(g); }, true);
+  wireTabBar(g); wireCatch(g); layoutGroups();
+  if (!keep) focusGroup(g, true);
+  return g;
+}
+function removeGroup(g) {
+  const i = state.groups.indexOf(g); if (i < 0 || state.groups.length < 2) return;
+  const keep = grp() === g ? null : grp();
+  state.groups.splice(i, 1); g.editor.dispose(); g.el.remove();
+  focusGroup(keep || state.groups[0]); layoutGroups();
+}
+function layoutGroups() { // een versleepbare scheiding tussen twee helften
+  $('#groups').querySelector('.sash')?.remove();
+  state.groups.forEach(g => { g.el.style.flex = ''; });
+  if (state.groups.length < 2) return;
+  const sash = document.createElement('div'); sash.className = 'sash'; state.groups[0].el.after(sash);
+  sash.onmousedown = e => {
+    e.preventDefault(); sash.classList.add('drag');
+    const box = $('#groups').getBoundingClientRect();
+    const move = ev => { const r = Math.min(0.85, Math.max(0.15, (ev.clientX - box.left) / box.width)); state.groups[0].el.style.flex = `${r} 1 0`; state.groups[1].el.style.flex = `${1 - r} 1 0`; };
+    const up = () => { sash.classList.remove('drag'); removeEventListener('mousemove', move); removeEventListener('mouseup', up); };
+    addEventListener('mousemove', move); addEventListener('mouseup', up);
+  };
+}
+
+// ----- slepen: tabs omwisselen, tabs en bestanden naar een helft, of naar de rand voor split view -----
+function startDrag(e, paths, from) {
+  dnd = { paths, from };
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData('application/x-editor-file', paths.join('\n'));
+  setTimeout(() => { if (dnd) document.body.classList.add('dnd'); }); // pas na de start: anders breekt Chrome het slepen soms af
+}
+function endDrag() { dnd = null; document.body.classList.remove('dnd'); clearMarks(); hideOverlay(); }
+document.addEventListener('dragend', endDrag);
+const hideOverlay = () => $('#drop-overlay').classList.add('hidden');
+function showOverlay(g, zone) { // lichtgrijze overlay op de helft (of de hele groep) waar je loslaat
+  const c = g.catchEl.getBoundingClientRect(), box = $('#groups').getBoundingClientRect(), o = $('#drop-overlay');
+  let left = c.left - box.left, width = c.width;
+  if (zone === 'left') width = c.width / 2; else if (zone === 'right') { left += c.width / 2; width = c.width / 2; }
+  Object.assign(o.style, { left: left + 'px', top: c.top - box.top + 'px', width: width + 'px', height: c.height + 'px' });
+  o.classList.remove('hidden');
+}
+function clearMarks() { document.querySelectorAll('.drop-before, .drop-after, .drop-empty').forEach(el => el.classList.remove('drop-before', 'drop-after', 'drop-empty')); }
+function wireCatch(g) {
+  const zoneOf = e => {
+    if (state.groups.length >= MAX_GROUPS) return 'center'; // maximaal twee helften
+    const r = g.catchEl.getBoundingClientRect(), x = (e.clientX - r.left) / r.width;
+    return x < 0.33 ? 'left' : x > 0.67 ? 'right' : 'center';
+  };
+  g.catchEl.addEventListener('dragover', e => {
+    if (!dnd) return;
+    e.preventDefault(); e.dataTransfer.dropEffect = 'move'; clearMarks();
+    const z = zoneOf(e);
+    if (z === 'center' && dnd.from === g) hideOverlay(); else showOverlay(g, z); // een tab op zijn eigen helft: niets te doen
+  });
+  g.catchEl.addEventListener('dragleave', hideOverlay);
+  g.catchEl.addEventListener('drop', e => {
+    if (!dnd) return;
+    e.preventDefault(); const z = zoneOf(e), d = dnd; endDrag(); dropOn(g, z, d);
+  });
+}
+async function dropOn(g, zone, d) {
+  const target = zone === 'center' ? g : addGroup(zone);
+  for (const p of d.paths) {
+    if (d.from && d.from !== target) moveTab(p, d.from, target);
+    else if (!d.from) await openFile(p, target);
+  }
+  pruneGroups(); renderTabs();
+}
+function wireTabBar(g) { // tabs omwisselen door ze te slepen, ook naar de tabbalk van de andere helft
+  const bar = g.tabsEl;
+  const indexAt = e => { const tabs = [...bar.querySelectorAll('.tab')]; const i = tabs.findIndex(t => { const r = t.getBoundingClientRect(); return e.clientX < r.left + r.width / 2; }); return i < 0 ? tabs.length : i; };
+  bar.addEventListener('dragover', e => {
+    if (!dnd) return;
+    e.preventDefault(); e.dataTransfer.dropEffect = 'move'; hideOverlay(); clearMarks();
+    const tabs = bar.querySelectorAll('.tab'), i = indexAt(e);
+    if (!tabs.length) bar.classList.add('drop-empty'); else if (i < tabs.length) tabs[i].classList.add('drop-before'); else tabs[tabs.length - 1].classList.add('drop-after');
+  });
+  bar.addEventListener('dragleave', e => { if (!bar.contains(e.relatedTarget)) clearMarks(); });
+  bar.addEventListener('drop', async e => {
+    if (!dnd) return;
+    e.preventDefault(); const i = indexAt(e), d = dnd; endDrag();
+    for (const [k, p] of d.paths.entries()) {
+      if (d.from) moveTab(p, d.from, g, i + k);
+      else { await openFile(p, g); moveTab(p, g, g, i + k); }
+    }
+    pruneGroups(); renderTabs();
+  });
+}
+function dragPaths(p) { // sleep je een van meerdere geselecteerde bestanden, dan gaan ze allemaal mee
+  const files = new Set(); (function w(ns) { for (const n of ns) n.type === 'file' ? files.add(n.path) : w(n.children); })(state.tree);
+  return state.sel.has(p) && state.sel.size > 1 ? [...state.sel].filter(x => files.has(x)) : [p];
 }
 async function save(path = state.active) {
   const model = state.models[path]; if (!model) return;
@@ -308,8 +465,7 @@ async function refreshOpen(paths) {
     state.kinds[p] = fresh;
     if (fresh.kind === 'text' && state.models[p]) { state.saved[p] = fresh.content; state.models[p].setValue(fresh.content); }
   }
-  const a = state.active;
-  if (a && paths.includes(a) && state.kinds[a] && state.kinds[a].kind !== 'text') showViewer(a, state.kinds[a]);
+  for (const g of state.groups) if (g.active && paths.includes(g.active) && state.kinds[g.active]?.kind !== 'text') showViewer(g, g.active, state.kinds[g.active]);
 }
 async function uploadList(list) {
   const dir = targetDir();
@@ -422,16 +578,7 @@ function setupHtmlTags(ed) {
 require.config({ paths: { vs: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs' } });
 require(['vs/editor/editor.main'], async () => {
   monaco = window.monaco;
-  editor = monaco.editor.create($('#editor'), {
-    theme: 'vs-dark', automaticLayout: true, fontSize: 14, minimap: { enabled: true },
-    fontFamily: 'Consolas, "Courier New", monospace', scrollBeyondLastLine: false, tabSize: 2,
-    renderWhitespace: 'selection', smoothScrolling: true, cursorSmoothCaretAnimation: 'on', bracketPairColorization: { enabled: true },
-  });
-  $('#editor').classList.add('hidden');
-  setupHtmlTags(editor);
-  editor.onDidChangeCursorPosition(e => $('#st-pos').textContent = `Rg ${e.position.lineNumber}, Kol ${e.position.column}`);
-  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => save());
-  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyP, openPreview);
+  addGroup(); // de eerste editorhelft; een tweede ontstaat als je een bestand naar de rand sleept
   await loadTree();
 });
 addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); save(); } });
